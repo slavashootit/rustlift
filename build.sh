@@ -51,8 +51,8 @@ cat > "$APP/Contents/Info.plist" <<'PL'
   <key>CFBundleDevelopmentRegion</key><string>uk</string>
   <key>CFBundleLocalizations</key><array><string>uk</string></array>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0.1</string>
+  <key>CFBundleVersion</key><string>1.0.1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>«Показати у Finder» з Rustlift просить Finder показати файл.</string>
