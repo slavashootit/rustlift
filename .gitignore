@@ -1,0 +1,16 @@
+core/target/
+build/
+dist/
+.DS_Store
+._*
+.env*
+*.p12
+*.pem
+*.key
+# Working notes, task specs, concept sketches and live screenshots stay local.
+CLAUDE.md
+КОНЦЕПЦІЯ_*.md
+concepts/
+docs/tasks/
+docs/t29/
+docs/*.md

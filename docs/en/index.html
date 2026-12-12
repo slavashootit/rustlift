@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rustlift — a file manager for Mac</title>
+<meta name="description" content="Rustlift is a dual-pane file manager for Mac with tabs. It keeps a catalog of every drive, so it finds a file even when the drive is unplugged, and shows the duration, resolution and fps of videos right in the list. Free, Apple Silicon.">
+<meta property="og:title" content="Rustlift — a file manager for Mac">
+<meta property="og:description" content="Two panes, search across every drive (unplugged ones too), video columns and a map of disk space.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://slavashootit.github.io/rustlift/img/window.webp">
+<meta name="theme-color" content="#0b0c0d">
+<link rel="icon" href="../img/icon.png" type="image/png">
+<link rel="apple-touch-icon" href="../img/apple-touch-icon.png">
+<link rel="stylesheet" href="../style.css">
+<link rel="alternate" hreflang="uk" href="https://slavashootit.github.io/rustlift/">
+<link rel="alternate" hreflang="en" href="https://slavashootit.github.io/rustlift/en/">
+<link rel="alternate" hreflang="x-default" href="https://slavashootit.github.io/rustlift/">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap">
+    <a class="logo" href="#"><img src="../img/icon.png" alt="" width="28" height="28">Rustlift</a>
+    <nav aria-label="Sections">
+      <a href="#search">Search</a>
+      <a href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/slavashootit/rustlift">GitHub</a>
+    </nav>
+    <a class="lang" href="../" lang="uk" hreflang="uk" aria-label="Українська версія"><span>UA</span><span aria-current="true">EN</span></a>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="wrap">
+      <p class="tc"><b>00:00</b> A file manager for Mac</p>
+      <h1>Every file on every drive. <span class="dim">Even the ones <em>in&nbsp;the&nbsp;drawer</em>.</span></h1>
+      <p class="lead">Rustlift is a dual-pane file manager for Mac with tabs. It keeps a catalog of every drive, so it finds a file even when that drive is unplugged. Add the free ffmpeg and the list also shows each video's duration, resolution and fps.</p>
+      <div class="cta">
+        <a class="btn" href="https://github.com/slavashootit/rustlift/releases/latest/download/Rustlift.dmg">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+          Download for Mac
+        </a>
+        <p class="meta">Free · macOS 14+ · Apple Silicon<br>The app's interface is in Ukrainian for now. <a href="https://github.com/slavashootit/rustlift">Source on GitHub</a></p>
+      </div>
+      <figure class="hero-shot">
+        <div class="shot"><img src="../img/window.webp" alt="Rustlift window: the left pane is a shoot folder whose list shows each video's duration, resolution, fps and size; the right pane holds renders" width="2710" height="1180" fetchpriority="high"></div>
+      </figure>
+    </div>
+  </section>
+
+  <section class="sec" id="search" aria-labelledby="search-h">
+    <div class="wrap split">
+      <div>
+        <p class="tc"><b>01</b> Search</p>
+        <h2 id="search-h">It searches drives that aren't even plugged in.</h2>
+        <p class="intro">Rustlift remembers the file names on every drive you have ever connected. Type a few letters and matches from all of them show up at once. A file on an unplugged drive is marked "in the drawer", so you know which drive to go and get. A million names take about 5 ms.</p>
+        <p class="intro">You can type a request in plain words: the assistant picks out the date, file type, size and drive and shows chips with what it understood. It currently understands Ukrainian. Search opens from any app with <kbd>⌥Space</kbd>.</p>
+      </div>
+      <figure class="shot"><img src="../img/search.webp" alt="Search for «договір» (contract): three PDFs, two on the drive «Архів 2025» marked «у шухляді» (in the drawer), one on the connected drive «Зйомки»" width="1560" height="400" loading="lazy"></figure>
+    </div>
+  </section>
+
+  <section class="sec" id="video" aria-labelledby="video-h">
+    <div class="wrap split">
+      <div>
+        <p class="tc"><b>02</b> Video</p>
+        <h2 id="video-h">See the footage without opening it.</h2>
+        <p class="intro">The list shows the duration, resolution, fps and codec of every clip. Media view (<kbd>⌘3</kbd>) shows large frames: move the mouse across a thumbnail to scrub through the video. You pick the take without opening each file.</p>
+        <p class="intro"><kbd>⌘I</kbd> shows the rest: bitrate, bit depth, audio and which drive the file lives on.</p>
+      </div>
+      <figure class="shot info-shot"><img src="../img/info.webp" alt="Info window for the video C0043.MP4: 618.7 MB, 0:47, 1920×1080, 50 fps, HEVC, 105.3 Mbit/s" width="400" height="310" loading="lazy"></figure>
+    </div>
+  </section>
+
+  <section class="sec" id="features" aria-labelledby="features-h">
+    <div class="wrap">
+      <p class="tc"><b>03</b> Features</p>
+      <h2 id="features-h">What else it does</h2>
+      <div class="rows">
+        <div class="row"><h3>Two panes, tabs</h3><p>Left and right panes, each with its own tabs. Drag files between them, or tear a tab off into its own window. After a restart the same tabs come back.</p></div>
+        <div class="row"><h3>Disk space <kbd>⌘⇧M</kbd></h3><p>A map of what takes up space, even on an unplugged drive. "Move off the Mac" sends heavy folders to an external drive and checks the copy before removing the original.</p></div>
+        <div class="row"><h3>Copy queue</h3><p>Copies to one drive run one after another, copies to different drives run side by side. Pause the queue or reorder it; progress shows on the Dock icon. <kbd>⌘Z</kbd> undoes a move.</p></div>
+        <div class="row"><h3>Command palette <kbd>⌘K</kbd></h3><p>Type any action by name: "to jpg", "speed", "duplicates". It also understands words typed in the wrong keyboard layout.</p></div>
+        <div class="row"><h3>Convert</h3><p>Video, audio, images and PDF to the format you need: shrink for Telegram, cut the file size, change audio speed, split the voice from the music.</p></div>
+        <div class="row"><h3>Send</h3><p>Right-click, "Send", then Telegram or Google Drive. Once the upload to Drive finishes, the link is already on your clipboard.</p></div>
+        <div class="row"><h3>Archives as folders</h3><p>Zip, 7z and rar open like ordinary folders. Cyrillic names from Windows archives come out readable.</p></div>
+        <div class="row"><h3>Batch rename</h3><p>A pattern with a counter, the shooting date and the folder name. Conflicts show up before anything changes.</p></div>
+        <div class="row"><h3>Duplicates <kbd>⌥⌘D</kbd></h3><p>Compares contents, so it finds identical files under different names, across all drives.</p></div>
+        <div class="row"><h3>Safe eject</h3><p>Drive won't eject? Rustlift shows which app is holding it.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec" id="extras" aria-labelledby="extras-h">
+    <div class="wrap">
+      <p class="tc"><b>04</b> Add-ons</p>
+      <h2 id="extras-h">Turn on what you need.</h2>
+      <p class="intro">Rustlift works without any of these. A few features rely on free tools, and you install them from inside the app: Settings, the «Додатково» (Extras) section. Each button opens Terminal with the script in view, so you see exactly what gets installed.</p>
+      <div class="addons">
+        <div class="addon"><h3>Video and audio</h3><p class="for">ffmpeg · ≈ 100 MB</p><p>Duration, resolution and fps in the list, Media view, video and audio conversion.</p></div>
+        <div class="addon"><h3>Images, PDF, archives</h3><p class="for">≈ 300 MB</p><p>HEIC, SVG and WebP, PDF compression, 7z and rar archives.</p></div>
+        <div class="addon"><h3>Google Drive</h3><p class="for">rclone · ≈ 60 MB</p><p>"Send ▸ Google Drive" with the link on your clipboard.</p></div>
+        <div class="addon"><h3>Ask Claude</h3><p class="for">Claude Code · ≈ 200 MB</p><p><kbd>⇧↵</kbd> in search: Claude finds files from your description. Needs a Claude subscription.</p></div>
+        <div class="addon"><h3>Speech to text</h3><p class="for">Parakeet · ≈ 3 GB</p><p>Text and .srt subtitles next to the file, offline.</p></div>
+        <div class="addon"><h3>Vocals, instrumental</h3><p class="for">≈ 3.5 GB</p><p>Vocals only, instrumental, drums and voice denoise. Offline too.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec" id="install" aria-labelledby="install-h">
+    <div class="wrap">
+      <p class="tc"><b>05</b> Getting started</p>
+      <h2 id="install-h">Install</h2>
+      <ol class="steps">
+        <li><div><p><b>Download <a href="https://github.com/slavashootit/rustlift/releases/latest/download/Rustlift.dmg">Rustlift.dmg</a></b> and drag Rustlift into Applications.</p></div></li>
+        <li><div><p><b>On first launch</b> macOS says it can't verify the developer. Open System Settings → Privacy &amp; Security, scroll down and click "Open Anyway" next to the Rustlift message. You only do this once.</p><p>Rustlift is signed with the developer's own certificate. It has no paid Apple certificate, so macOS asks for permission.</p></div></li>
+      </ol>
+      <ul class="reqs" aria-label="Requirements">
+        <li>macOS 14 Sonoma or later</li>
+        <li>Apple Silicon (M1 or later)</li>
+        <li>Interface in Ukrainian for now</li>
+        <li>Free</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="final" aria-labelledby="final-h">
+    <div class="wrap">
+      <h2 id="final-h">Try it on your own drives.</h2>
+      <div class="cta">
+        <a class="btn" href="https://github.com/slavashootit/rustlift/releases/latest/download/Rustlift.dmg">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+          Download for Mac
+        </a>
+        <p class="meta">Free · macOS 14+ · Apple Silicon<br><a href="https://github.com/slavashootit/rustlift/releases">All releases</a></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Rustlift — a file manager for Mac</span>
+    <span><a href="https://github.com/slavashootit/rustlift">GitHub</a> · <a href="../" lang="uk" hreflang="uk">Українською</a></span>
+  </div>
+</footer>
+</body>
+</html>
