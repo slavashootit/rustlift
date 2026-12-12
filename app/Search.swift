@@ -75,7 +75,7 @@ final class SearchController: NSObject, NSTextFieldDelegate, NSTableViewDataSour
         field.cell?.isScrollable = true
         field.cell?.usesSingleLineMode = true
         field.onFocus = { [weak self] in self?.show() }
-        let kbd = label("⌘ Space", T.digits(11.5), T.muted)
+        let kbd = label(HotKey.label.replacingOccurrences(of: "Space", with: " Space"), T.digits(11.5), T.muted)
         [icon, field, kbd].forEach(box.addSubview)
         box.onClick = { [weak self] in self?.focus() }
         NSLayoutConstraint.activate([

@@ -17,7 +17,7 @@ bench=$(cargo test --release --quiet --manifest-path core/Cargo.toml --test inde
 /Applications/Rustlift.app/Contents/MacOS/Rustlift --selftest 2>/dev/null | grep -a "OK   пошук по каталогу" >/dev/null && ok "selftest: міст пошуку" || bad "selftest пошуку"
 
 echo "== Вікно"
-for k in "class SearchController" "class HotKey" "kVK_Space" "UInt32(cmdKey)" "⌘ Space" "у шухляді" "indexVolumes" "Оновити індекс дисків" "OrbStack" 'starts_with("._")'; do
+for k in "class SearchController" "class HotKey" "kVK_Space" "UInt32(cmdKey)" "HotKey.label" "у шухляді" "indexVolumes" "Оновити індекс дисків" "OrbStack" 'starts_with("._")'; do
   grep -rq -- "$k" app/ core/src/ && ok "$k" || bad "$k"
 done
 
