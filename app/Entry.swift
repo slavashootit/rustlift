@@ -215,6 +215,9 @@ enum Main {
         if let i = CommandLine.arguments.firstIndex(of: "--server-mount-check"), CommandLine.arguments.count > i + 1 {  // T33
             exit(serverMountCheck(CommandLine.arguments[i + 1]))
         }
+        if let i = CommandLine.arguments.firstIndex(of: "--server-sniff"), CommandLine.arguments.count > i + 1 {  // T33
+            exit(serverSniffCheck(CommandLine.arguments[i + 1]))
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--snapshot-t33"), CommandLine.arguments.count > i + 1 {
             t33Snapshot(prefix: CommandLine.arguments[i + 1])
             exit(0)

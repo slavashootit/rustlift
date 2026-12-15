@@ -87,6 +87,7 @@ final class Sidebar: NSView {
             nc.addObserver(self, selector: #selector(reloadVolumes), name: n, object: nil)
         }
         Servers.load()
+        FTPBridge.load()
         reloadVolumes()
     }
     required init?(coder: NSCoder) { fatalError() }

@@ -92,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
                                        releaseCertificates: ["03b66a4abc6988ca939e8c8c9cb3a3b3593a3b5a"], assetSuffix: ".zip"))
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        FTPBridge.startup()
         let env = ProcessInfo.processInfo.environment
         // RUSTLIFT_SETTINGS: another settings file (checks of the look without touching the real one).
         let prefsNote = Prefs.load(env["RUSTLIFT_SETTINGS"] ?? Core.settingsFile)
@@ -221,6 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        FTPBridge.shutdown()
         // An empty side shelf is 240 pt of nothing: the next launch starts without it (⌘B or the toolbar button brings it back).
         if shelfShown, Prefs.s.ui.shelf != "top", shelf.state.rows.isEmpty { UserDefaults.standard.set(false, forKey: "shelfShown") }
     }

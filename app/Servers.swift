@@ -11,6 +11,8 @@ struct ServerTarget: Equatable {
     let user: String?
     /// Only for this one mount, never written anywhere.
     let password: String?
+    /// The scheme was not typed: smb is a guess, and a port of its own lets Rustlift look at what really answers there.
+    var guessed = false
 
     /// The address as it is shown and remembered: no password, readable Cyrillic.
     var shown: String { Servers.display(url) }
@@ -24,11 +26,7 @@ enum ServerError: Error, Equatable {
         switch self {
         case .empty: return "Впиши адресу сервера, наприклад smb://192.168.1.10/Монтаж"
         case .scheme(let s):
-            switch s {
-            case "sftp", "ssh": return "SFTP macOS не підключає як диск — навіть Finder. Підходять smb://, afp://, nfs://, http(s):// (WebDAV)"
-            case "ftp", "ftps": return "FTP macOS більше не підключає як диск. Підходять smb://, afp://, nfs://, http(s):// (WebDAV)"
-            default: return "Схема «\(s)://» не підходить. Підходять smb://, afp://, nfs://, http(s):// (WebDAV), vnc://"
-            }
+            return "Схема «\(s)://» не підходить. Підходять smb://, afp://, nfs://, http(s):// (WebDAV), ftp://, sftp://, vnc://"
         case .host: return "У адресі нема імені чи IP сервера. Приклад: smb://192.168.1.10/Монтаж"
         }
     }
@@ -58,7 +56,7 @@ enum Servers {
         var recent: [String] = []
     }
 
-    static let schemes: Set<String> = ["smb", "afp", "nfs", "http", "https", "vnc"]
+    static let schemes: Set<String> = ["smb", "afp", "nfs", "http", "https", "vnc", "ftp", "ftps", "sftp"]
     static let recentLimit = 10
 
     static var file = FileManager.default.homeDirectoryForCurrentUser
@@ -85,8 +83,9 @@ enum Servers {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.isEmpty { return .failure(.empty) }
         // A Windows address: \\server\share
+        var guessed = false
         if s.hasPrefix("\\\\") { s = "smb://" + s.dropFirst(2).replacingOccurrences(of: "\\", with: "/") }
-        if !s.contains("://") { s = "smb://" + s }
+        if !s.contains("://") { s = "smb://" + s; guessed = true }
         guard let sep = s.range(of: "://") else { return .failure(.empty) }
         let scheme = s[s.startIndex..<sep.lowerBound].lowercased()
         guard schemes.contains(scheme) else { return .failure(.scheme(scheme)) }
@@ -108,7 +107,7 @@ enum Servers {
         let userPart = user.flatMap { $0.isEmpty ? nil : encodeUser($0) }.map { $0 + "@" } ?? ""
         guard let url = URL(string: "\(scheme)://\(userPart)\(authority)\(path)") else { return .failure(.host) }
         return .success(ServerTarget(url: url, user: user.flatMap { $0.isEmpty ? nil : $0.removingPercentEncoding ?? $0 },
-                                     password: pass.flatMap { $0.isEmpty ? nil : $0.removingPercentEncoding ?? $0 }))
+                                     password: pass.flatMap { $0.isEmpty ? nil : $0.removingPercentEncoding ?? $0 }, guessed: guessed))
     }
 
     /// Cyrillic and spaces get percent-encoded once; an address that is already encoded stays as it is.
@@ -134,10 +133,10 @@ enum Servers {
         var auth = String(rest[rest.startIndex..<slash])
         var path = String(rest[slash...])
         if let at = auth.lastIndex(of: "@") { auth = String(auth[auth.index(after: at)...]) }
-        let host = auth.hasPrefix("[") ? auth : String(auth.split(separator: ":", maxSplits: 1).first ?? "")
+        // host:port — two services on one host are two different servers
         path = path.removingPercentEncoding ?? path
         while path.hasSuffix("/") { path.removeLast() }
-        return (host, path)
+        return (auth, path)
     }
 
     /// «Монтаж · nas.local» for the sidebar; the host alone when there is no folder in the address.
@@ -185,9 +184,10 @@ enum Servers {
     /// File systems of network folders, and the name the person knows them by.
     static let remoteTypes: [String: String] = ["smbfs": "SMB", "afpfs": "AFP", "nfs": "NFS", "webdav": "WebDAV"]
 
-    /// Network folders mounted under /Volumes, read straight from the mount table: it is exact the moment a mount
-    /// happens (the system's list of volumes lags behind), and it never waits for a server.
-    static func shares() -> [Share] {
+    struct MountLine { let on: String; let type: String; let from: String }
+
+    /// The system's mount table, read at once (no waiting for servers).
+    static func mountTable() -> [MountLine] {
         var table: UnsafeMutablePointer<statfs>?
         let n = getmntinfo(&table, MNT_NOWAIT)
         guard n > 0, let table else { return [] }
@@ -195,15 +195,22 @@ enum Servers {
             var f = field
             return withUnsafeBytes(of: &f) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
         }
+        return (0..<Int(n)).map { MountLine(on: text(table[$0].f_mntonname), type: text(table[$0].f_fstypename), from: text(table[$0].f_mntfromname)) }
+    }
+
+    /// Network folders: under /Volumes (smb, afp, nfs, WebDAV) and the FTP/SFTP folders Rustlift mounts itself.
+    /// Read from the mount table: it is exact the moment a mount happens (the system's list of volumes lags behind).
+    static func shares() -> [Share] {
         var out: [Share] = []
-        for i in 0..<Int(n) {
-            let type = text(table[i].f_fstypename)
-            let on = text(table[i].f_mntonname)
-            guard let label = remoteTypes[type], on.hasPrefix("/Volumes/"), !on.dropFirst(9).hasPrefix(".") else { continue }
-            let url = URL(fileURLWithPath: on)
-            let remote = (try? url.resourceValues(forKeys: [.volumeURLForRemountingKey]))?.volumeURLForRemounting?.absoluteString
-                ?? remoteAddress(type: type, from: text(table[i].f_mntfromname))
-            out.append(Share(name: url.lastPathComponent, path: on, remote: remote, fs: label))
+        for m in mountTable() {
+            if let label = remoteTypes[m.type], m.on.hasPrefix("/Volumes/"), !m.on.dropFirst(9).hasPrefix(".") {
+                let url = URL(fileURLWithPath: m.on)
+                let remote = (try? url.resourceValues(forKeys: [.volumeURLForRemountingKey]))?.volumeURLForRemounting?.absoluteString
+                    ?? remoteAddress(type: m.type, from: m.from)
+                out.append(Share(name: url.lastPathComponent, path: m.on, remote: remote, fs: label))
+            } else if m.type == "nfs", let e = FTPBridge.entry(for: m.on) {
+                out.append(Share(name: title(e.address), path: m.on, remote: e.address, fs: e.address.hasPrefix("sftp") ? "SFTP" : "FTP"))
+            }
         }
         return out.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
@@ -243,17 +250,26 @@ enum Servers {
 
     /// One attempt to connect: first a quick look whether anything answers at the address, then the system mount.
     final class MountTask {
-        fileprivate var request: Request?
-        fileprivate var probe: NWConnection?
-        fileprivate var timer: DispatchWorkItem?
-        fileprivate(set) var stopped = false
+        var request: Request?
+        var probe: NWConnection?
+        var timer: DispatchWorkItem?
+        /// FTP and SFTP go through rclone: the process that is mounting right now.
+        var process: Process?
+        /// What was really connected to (the scheme may have been found out on the way).
+        var target: ServerTarget?
+        private(set) var stopped = false
         func cancel() {
             stopped = true
             timer?.cancel(); timer = nil
             probe?.cancel(); probe = nil
+            process?.terminate(); process = nil
             Servers.cancel(request); request = nil
         }
     }
+
+    /// Said once after a connection (the status line shows it): «пароль іде відкритим текстом».
+    static var warning: String?
+    static func takeWarning() -> String? { defer { warning = nil }; return warning }
 
     /// The port a scheme talks on when the address names none (nfs and vnc are not looked at: they use other ways).
     static func defaultPort(_ url: URL) -> UInt16? {
@@ -263,6 +279,9 @@ enum Servers {
         case "afp": return 548
         case "http": return 80
         case "https": return 443
+        case "ftp": return 21
+        case "ftps": return 990
+        case "sftp": return 22
         default: return nil
         }
     }
@@ -310,25 +329,111 @@ enum Servers {
         conn.start(queue: .main)
     }
 
+    /// What a server says first (FTP and SSH greet at once) or answers to a plain HTTP request, as a scheme.
+    static func classify(banner: Data) -> String? {
+        let head = String(decoding: banner.prefix(8), as: UTF8.self)
+        if head.hasPrefix("220") { return "ftp" }
+        if head.hasPrefix("SSH-") { return "sftp" }
+        if head.hasPrefix("HTTP/") { return "http" }
+        if banner.count >= 2, banner[banner.startIndex] == 0x15 || banner[banner.startIndex] == 0x16, banner[banner.startIndex + 1] == 0x03 { return "https" }
+        return nil
+    }
+
+    /// Port numbers that name the protocol on their own.
+    static let knownPorts: [UInt16: String] = [21: "ftp", 22: "sftp", 445: "smb", 548: "afp", 2049: "nfs", 80: "http", 8080: "http", 5005: "http",
+                                               443: "https", 5006: "https", 8443: "https"]
+
+    /// Asks the port what it is: greeting first, then a plain HTTP request. `nil` = no idea (the caller keeps its guess).
+    static func sniff(host: String, port: UInt16, task: MountTask, done: @escaping (String?) -> Void) {
+        guard let p = NWEndpoint.Port(rawValue: port) else { done(nil); return }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: p, using: .tcp)
+        task.probe = conn
+        var finished = false
+        func finish(_ scheme: String?) {
+            guard !finished, !task.stopped else { return }
+            finished = true
+            conn.cancel(); task.probe = nil
+            done(scheme)
+        }
+        func listen(_ seconds: Double, then: @escaping () -> Void) {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { data, _, _, error in
+                if let data, !data.isEmpty { finish(classify(banner: data)) } else if error != nil { finish(nil) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { if !finished { then() } }
+        }
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                listen(2.0) {
+                    // Silent server: ask it as a web server would be asked.
+                    conn.send(content: Data("OPTIONS / HTTP/1.0\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish(nil) }
+                }
+            case .failed, .waiting: finish(nil)
+            default: break
+            }
+        }
+        conn.start(queue: .main)
+    }
+
+    /// The same address with another scheme: `smb://h:14149/x` → `ftp://h:14149/x`.
+    static func retarget(_ t: ServerTarget, scheme: String) -> ServerTarget {
+        let s = t.url.absoluteString
+        guard let r = s.range(of: "://"), let url = URL(string: scheme + "://" + s[r.upperBound...]) else { return t }
+        return ServerTarget(url: url, user: t.user, password: t.password, guessed: false)
+    }
+
+    static func kind(_ scheme: String?) -> String {
+        switch scheme {
+        case "ftp", "ftps": return "FTP"
+        case "sftp": return "SFTP"
+        case "http", "https": return "WebDAV"
+        case "smb": return "SMB"
+        case "afp": return "AFP"
+        case "nfs": return "NFS"
+        default: return "мережевий"
+        }
+    }
+
     /// Starts the connection; macOS shows its own sign-in window when the server wants one. `done` runs on the main thread.
+    /// `note` reports what Rustlift has found out on the way («Це FTP-сервер»).
     @discardableResult
-    static func mount(_ t: ServerTarget, allowUI: Bool = true, guest: Bool = false, look: Bool = true,
+    static func mount(_ t: ServerTarget, allowUI: Bool = true, guest: Bool = false, look: Bool = true, note: ((String) -> Void)? = nil,
                       done: @escaping (MountOutcome) -> Void) -> MountTask {
         let task = MountTask()
+        task.target = t
         if t.url.scheme == "vnc" {
             // Screen sharing is not a disk: hand it to the system.
             done(NSWorkspace.shared.open(t.url) ? .handedOff : .failed("Не вдалося відкрити «Спільний екран»"))
             return task
         }
-        func go() {
+        func start(_ t: ServerTarget) {
             guard !task.stopped else { return }
-            task.request = netfsMount(t, allowUI: allowUI, guest: guest, done: done)
+            task.target = t
+            if FTPBridge.handles(t.url.scheme) {
+                FTPBridge.connect(t, task: task, note: note, done: done)
+            } else {
+                task.request = netfsMount(t, allowUI: allowUI, guest: guest, done: done)
+            }
+        }
+        func afterLook() {
+            guard !task.stopped else { return }
+            // No scheme typed but a port of its own: find out what really answers there (the greeting says FTP, SSH, HTTP…).
+            if t.guessed, let host = t.url.host, let port = t.url.port.flatMap({ UInt16(exactly: $0) }) {
+                sniff(host: host, port: port, task: task) { found in
+                    let scheme = found ?? knownPorts[port]
+                    if let scheme, scheme != t.url.scheme {
+                        note?("Це \(kind(scheme))-сервер, підключаю як \(scheme)://")
+                        start(retarget(t, scheme: scheme))
+                    } else { start(t) }
+                }
+            } else { start(t) }
         }
         if look, let host = t.url.host, let port = defaultPort(t.url) {
             probe(host: host, port: port, timeout: 6, task: task) { why in
-                if let why { done(.failed(why)) } else { go() }
+                if let why { done(.failed(why)) } else { afterLook() }
             }
-        } else { go() }
+        } else { afterLook() }
         return task
     }
 
@@ -361,6 +466,7 @@ enum Servers {
 
     /// Unmount a share; busy ones answer with a reason in words.
     static func unmount(_ s: Share) -> String? {
+        if let e = FTPBridge.entry(for: s.path) { return FTPBridge.unmount(e) }
         do { try NSWorkspace.shared.unmountAndEjectDevice(at: URL(fileURLWithPath: s.path)); return nil } catch {
             return "«\(s.name)» зайнята: закрий файли з неї й спробуй ще раз"
         }
@@ -420,7 +526,7 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         field.translatesAutoresizingMaskIntoConstraints = false
         field.setAccessibilityLabel("Адреса сервера")
         field.target = self; field.action = #selector(connect)
-        let hint = NSTextField(wrappingLabelWithString: "Підходять smb://, afp://, nfs://, http(s):// (WebDAV) і vnc://. Логін і пароль спитає сама macOS і збереже в Звʼязці ключів — Rustlift їх не бачить.")
+        let hint = NSTextField(wrappingLabelWithString: "Підходять smb://, afp://, nfs://, http(s):// (WebDAV), ftp://, sftp:// і vnc://. Схему можна не писати: Rustlift сам визначить, що це за сервер. Логін і пароль спитає macOS або Rustlift, зберігає їх Звʼязка ключів.")
         hint.font = T.ui(11.5); hint.textColor = T.muted
         hint.translatesAutoresizingMaskIntoConstraints = false
         let listL = label("Обрані й недавні", T.ui(11.5, .semibold), T.muted)
@@ -531,8 +637,12 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         }
         slowHint = hint
         DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: hint)
-        task = Servers.mount(t) { [weak self] outcome in
+        task = Servers.mount(t, note: { [weak self] text in
             guard let self, mine == self.attempt else { return }
+            self.setStatus(text, error: false)
+        }) { [weak self] outcome in
+            guard let self, mine == self.attempt else { return }
+            let used = self.task?.target ?? t     // the scheme may have been found out on the way
             self.slowHint?.cancel()
             self.busy = false
             self.task = nil
@@ -542,12 +652,12 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             self.reload()
             switch outcome {
             case .mounted(let path):
-                Servers.remember(t.shown)
+                Servers.remember(used.shown)
                 self.window.orderOut(nil)
                 self.field.stringValue = ""
                 self.onMounted?(path)
             case .handedOff:
-                Servers.remember(t.shown)
+                Servers.remember(used.shown)
                 self.window.orderOut(nil)
             case .cancelled:
                 self.setStatus("Не підключено", error: false)
@@ -648,6 +758,14 @@ extension AppDelegate {
         active.focusContent()
         note("Підключено «\(URL(fileURLWithPath: path).lastPathComponent)»")
         refreshSidebars()
+        if let why = Servers.takeWarning() {
+            let a = NSAlert()
+            a.alertStyle = .warning
+            a.messageText = "Це з'єднання не зашифроване"
+            a.informativeText = why
+            a.addButton(withTitle: "Зрозуміло")
+            a.beginSheetModal(for: window)
+        }
     }
 
     func refreshSidebars() {
@@ -660,11 +778,13 @@ extension AppDelegate {
         guard case .success(let t) = Servers.parse(address) else { return }
         if let s = Servers.mounted(t.shown, in: sidebar.shares) { active.go(URL(fileURLWithPath: s.path)); return }
         note("Підключаюся до \(t.shown)… Якщо сервер спитає пароль, macOS покаже своє вікно")
-        Servers.mount(t) { [weak self] outcome in
+        var current: Servers.MountTask?
+        current = Servers.mount(t, note: { [weak self] text in self?.note(text) }) { [weak self] outcome in
             guard let self else { return }
+            let used = current?.target ?? t
             switch outcome {
-            case .mounted(let p): Servers.remember(t.shown); self.openShare(p)
-            case .handedOff: Servers.remember(t.shown)
+            case .mounted(let p): Servers.remember(used.shown); self.openShare(p)
+            case .handedOff: Servers.remember(used.shown)
             case .cancelled: self.note("Не підключено")
             case .failed(let why):
                 self.note(why)
@@ -751,9 +871,19 @@ func t33Selftest(base: URL, check: (String, Bool, String) -> Void) {
           && cred?.shown == "smb://anna@nas.local/Фото" && cred?.url.absoluteString.contains("секрет") == false, cred?.shown ?? "—")
     let enc = target("smb://nas/%D0%9C")
     ok("сервер: уже закодована адреса не кодується вдруге", enc?.url.absoluteString == "smb://nas/%D0%9C", enc?.url.absoluteString ?? "—")
-    ok("сервер: порожньо, ftp, sftp, без хоста — зрозумілі відмови", fail("  ") == .empty && fail("ftp://x/y") == .scheme("ftp")
-          && fail("sftp://x")?.text.contains("SFTP") == true && fail("smb:///тека") == .host,
-          [fail("  "), fail("ftp://x/y"), fail("smb:///тека")].map { $0.map { "\($0)" } ?? "—" }.joined(separator: ", "))
+    ok("сервер: порожньо, чужа схема, без хоста — зрозумілі відмови", fail("  ") == .empty && fail("gopher://x/y") == .scheme("gopher")
+          && fail("gopher://x")?.text.contains("sftp://") == true && fail("smb:///тека") == .host,
+          [fail("  "), fail("gopher://x/y"), fail("smb:///тека")].map { $0.map { "\($0)" } ?? "—" }.joined(separator: ", "))
+    let ftp = target("ftp://anna@nas.example.com:14149/Монтаж")
+    ok("сервер: ftp і sftp приймаються, порт зберігається", ftp?.url.port == 14149 && ftp?.user == "anna" && target("sftp://h")?.url.scheme == "sftp"
+       && FTPBridge.handles("ftp") && FTPBridge.handles("sftp") && !FTPBridge.handles("smb"), ftp?.shown ?? "—")
+    ok("сервер: без схеми адреса — здогад (smb), зі схемою — ні", target("nas.example.com:14149")?.guessed == true && target("smb://nas")?.guessed == false
+       && target("\\\\nas\\Фото")?.guessed == false && Servers.retarget(target("nas.example.com:14149")!, scheme: "ftp").url.absoluteString == "ftp://nas.example.com:14149")
+    ok("сервер: що це за сервер — за першими байтами", Servers.classify(banner: Data("220 NASFTPD Turbo station 1.3.9 Server (ProFTPD)\r\n".utf8)) == "ftp"
+       && Servers.classify(banner: Data("SSH-2.0-OpenSSH_9.6\r\n".utf8)) == "sftp" && Servers.classify(banner: Data("HTTP/1.1 207 Multi-Status".utf8)) == "http"
+       && Servers.classify(banner: Data([0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x46])) == "https" && Servers.classify(banner: Data([0x00, 0x00, 0x00, 0x2f])) == nil)
+    ok("сервер: ключ рахує порт (два сервіси на одному хості — два сервери)", Servers.key("ftp://nas:14149/x") != Servers.key("smb://nas/x")
+       && Servers.key("ftp://u@NAS:14149/X") == Servers.key("ftp://nas:14149/x/"))
     ok("сервер: порт і http(s) WebDAV проходять", target("https://dav.example.com:8443/remote.php/dav")?.url.port == 8443
           && target("NFS://10.0.0.5/export")?.url.scheme == "nfs" && target("vnc://mac.local")?.url.scheme == "vnc")
     ok("сервер: два записи однієї теки мають один ключ", Servers.key("smb://anna@NAS.local/Фото") == Servers.key("smb://nas.local/%D0%A4%D0%BE%D1%82%D0%BE/")
@@ -804,7 +934,7 @@ func t33Selftest(base: URL, check: (String, Bool, String) -> Void) {
     // A server that does not answer: the person gets the reason in seconds, not a spinner for minutes.
     func port(_ a: String) -> UInt16? { target(a).flatMap { Servers.defaultPort($0.url) } }
     ok("сервер: порт за схемою й порт із адреси", port("smb://nas/x") == 445 && port("https://dav.example.com/") == 443 && port("http://h:8080/") == 8080
-       && port("afp://h/x") == 548 && port("nfs://h/export") == nil, "\(String(describing: port("smb://nas/x")))")
+       && port("afp://h/x") == 548 && port("nfs://h/export") == nil && port("ftp://h") == 21 && port("sftp://h") == 22, "\(String(describing: port("smb://nas/x")))")
     var why: String?
     var got = false
     let probeTask = Servers.MountTask()
@@ -827,6 +957,10 @@ func serverMountCheck(_ address: String) -> Int32 {
     _ = NSApplication.shared
     guard case .success(let t) = Servers.parse(address) else { print("FAIL адресу не розібрано"); return 1 }
     var outcome: MountOutcome?
+    // A test server only: the login comes from the environment, no window is shown (also when the scheme is found out on the way).
+    FTPBridge.ask = { _, _, _, user in
+        FTPCredentials(user: user.isEmpty ? "t" : user, password: ProcessInfo.processInfo.environment["RUSTLIFT_TEST_PASSWORD"] ?? "", remember: false)
+    }
     let ui = !CommandLine.arguments.contains("--no-ui")
     let guest = CommandLine.arguments.contains("--guest")
     _ = Servers.mount(t, allowUI: ui, guest: guest) { outcome = $0 }
@@ -855,7 +989,12 @@ func serverMountCheck(_ address: String) -> Int32 {
     while again == nil && Date() < d2 { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1)) }
     if case .mounted(let p2)? = again { say(p2 == path, "повторне підключення веде в ту саму теку") } else { say(false, "повторне підключення: \(again.map { "\($0)" } ?? "тиша")") }
     if let share {
+        let bridged = FTPBridge.entry(for: share.path)
         let why = Servers.unmount(share)
+        if let bridged {
+            say(!FileManager.default.fileExists(atPath: bridged.path) && !FileManager.default.fileExists(atPath: bridged.cache) && kill(bridged.pid, 0) != 0,
+                "rclone зупинено, тека підключення й кеш прибрані")
+        }
         say(why == nil, "від'єднано\(why.map { ": \($0)" } ?? "")")
         say(!Servers.shares().contains { $0.path == path }, "після від'єднання зі списку зникла")
     }
@@ -900,4 +1039,20 @@ func t33Snapshot(prefix: String) {
     host.appearance = NSAppearance(named: .darkAqua)
     host.contentView = side
     png(side, "\(prefix)-sidebar.png")
+}
+
+/// `Rustlift --server-sniff host:port`: only listens to what the server says first (no login, nothing is sent but, for a
+/// silent server, one plain HTTP request) and prints what Rustlift takes it for.
+func serverSniffCheck(_ hostPort: String) -> Int32 {
+    _ = NSApplication.shared
+    guard case .success(let t) = Servers.parse(hostPort), let host = t.url.host, let port = t.url.port.flatMap({ UInt16(exactly: $0) }) else {
+        print("FAIL потрібна адреса з портом, наприклад nas.local:14149"); return 1
+    }
+    var found: String??
+    Servers.sniff(host: host, port: port, task: Servers.MountTask()) { found = .some($0) }
+    let deadline = Date().addingTimeInterval(15)
+    while found == nil && Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05)) }
+    guard let result = found else { print("FAIL нема відповіді за 15 с"); return 1 }
+    print("OK   \(host):\(port) — \(result.map { "\(Servers.kind($0)) (\($0)://)" } ?? "невідомо, лишається здогад smb://")")
+    return 0
 }
