@@ -54,6 +54,18 @@ enum Servers {
     struct State: Codable, Equatable {
         var favorites: [String] = []
         var recent: [String] = []
+        /// FTP/SFTP folder name under Rustlift/mounts → the address behind it, so a favourite folder on a server can reconnect it.
+        var bridges: [String: String] = [:]
+
+        init(favorites: [String] = [], recent: [String] = [], bridges: [String: String] = [:]) {
+            self.favorites = favorites; self.recent = recent; self.bridges = bridges
+        }
+        init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            favorites = try c.decodeIfPresent([String].self, forKey: .favorites) ?? []
+            recent = try c.decodeIfPresent([String].self, forKey: .recent) ?? []
+            bridges = try c.decodeIfPresent([String: String].self, forKey: .bridges) ?? [:]
+        }
     }
 
     static let schemes: Set<String> = ["smb", "afp", "nfs", "http", "https", "vnc", "ftp", "ftps", "sftp"]
@@ -169,7 +181,19 @@ enum Servers {
         save { s in
             s.recent.removeAll { key($0) == key(address) }
             s.recent.insert(address, at: 0)
+            // A saved server that was written with a wrong guess («smb://» for an FTP server) is corrected by a connection that worked.
+            if let i = s.favorites.firstIndex(where: { key($0) == key(address) }), s.favorites[i] != address { s.favorites[i] = address }
         }
+    }
+
+    /// For a folder inside a mounted FTP/SFTP server: the address to connect again and the path inside the server's folder.
+    static func bridgeTarget(for path: String) -> (address: String, inner: String)? {
+        let root = FTPBridge.mountsDir.path + "/"
+        guard path.hasPrefix(root) else { return nil }
+        let rest = path.dropFirst(root.count)
+        let name = String(rest.split(separator: "/").first ?? "")
+        guard !name.isEmpty, let address = state.bridges[name] else { return nil }
+        return (address, String(rest.dropFirst(name.count)))
     }
 
     static func clearRecent() { save { $0.recent = [] } }
@@ -274,7 +298,11 @@ enum Servers {
     /// The port a scheme talks on when the address names none (nfs and vnc are not looked at: they use other ways).
     static func defaultPort(_ url: URL) -> UInt16? {
         if let p = url.port { return UInt16(exactly: p) }
-        switch url.scheme {
+        return schemePort(url.scheme)
+    }
+
+    static func schemePort(_ scheme: String?) -> UInt16? {
+        switch scheme {
         case "smb": return 445
         case "afp": return 548
         case "http": return 80
@@ -376,6 +404,23 @@ enum Servers {
         conn.start(queue: .main)
     }
 
+    /// Does this address need a look at what answers on its port? A scheme that was not typed (smb is only a guess), or
+    /// smb/afp on a port that is not theirs (a FTP server behind `smb://host:14149`).
+    static func needsSniff(_ t: ServerTarget) -> Bool {
+        guard t.url.host != nil, let port = t.url.port else { return false }
+        if t.guessed { return true }
+        return ["smb", "afp"].contains(t.url.scheme ?? "") && UInt16(exactly: port) != schemePort(t.url.scheme)
+    }
+
+    /// The address with the scheme that really answers on its port (or the address itself when there is nothing to find out).
+    static func resolve(_ t: ServerTarget, task: MountTask = MountTask(), done: @escaping (ServerTarget) -> Void) {
+        guard needsSniff(t), let host = t.url.host, let port = t.url.port.flatMap({ UInt16(exactly: $0) }) else { done(t); return }
+        sniff(host: host, port: port, task: task) { found in
+            let scheme = found ?? (t.guessed ? knownPorts[port] : nil)
+            if let scheme, scheme != t.url.scheme { done(retarget(t, scheme: scheme)) } else { done(t) }
+        }
+    }
+
     /// The same address with another scheme: `smb://h:14149/x` → `ftp://h:14149/x`.
     static func retarget(_ t: ServerTarget, scheme: String) -> ServerTarget {
         let s = t.url.absoluteString
@@ -418,16 +463,10 @@ enum Servers {
         }
         func afterLook() {
             guard !task.stopped else { return }
-            // No scheme typed but a port of its own: find out what really answers there (the greeting says FTP, SSH, HTTP…).
-            if t.guessed, let host = t.url.host, let port = t.url.port.flatMap({ UInt16(exactly: $0) }) {
-                sniff(host: host, port: port, task: task) { found in
-                    let scheme = found ?? knownPorts[port]
-                    if let scheme, scheme != t.url.scheme {
-                        note?("Це \(kind(scheme))-сервер, підключаю як \(scheme)://")
-                        start(retarget(t, scheme: scheme))
-                    } else { start(t) }
-                }
-            } else { start(t) }
+            resolve(t, task: task) { found in
+                if found.url.scheme != t.url.scheme { note?("Це \(kind(found.url.scheme))-сервер, підключаю як \(found.url.scheme ?? "")://") }
+                start(found)
+            }
         }
         if look, let host = t.url.host, let port = defaultPort(t.url) {
             probe(host: host, port: port, timeout: 6, task: task) { why in
@@ -482,6 +521,7 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let table = NSTableView()
     private let status = label("", T.ui(11.5), T.muted)
     private let go = NSButton()
+    private let keep = NSButton(checkboxWithTitle: "Тримати в бічному меню", target: nil, action: nil)
     private let cancel = NSButton()
     private let spinner = NSProgressIndicator()
     private let add = NSButton()
@@ -561,11 +601,14 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         spinner.style = .spinning; spinner.controlSize = .small; spinner.isDisplayedWhenStopped = false
         spinner.translatesAutoresizingMaskIntoConstraints = false
 
+        keep.state = .on
+        keep.toolTip = "Після підключення сервер лишається в бічному меню під дисками: наступного разу один клік. Прибрати: правий клік ▸ «Прибрати з обраних серверів»"
+        keep.translatesAutoresizingMaskIntoConstraints = false
         go.title = "Підключитися"; go.bezelStyle = .rounded; go.keyEquivalent = "\r"; go.target = self; go.action = #selector(connect)
         cancel.title = "Скасувати"; cancel.bezelStyle = .rounded; cancel.keyEquivalent = "\u{1b}"; cancel.target = self; cancel.action = #selector(close)
         [go, cancel].forEach { $0.translatesAutoresizingMaskIntoConstraints = false }
 
-        [addressL, field, hint, listL, scroll, add, remove, status, spinner, go, cancel].forEach(root.addSubview)
+        [addressL, field, hint, listL, scroll, add, remove, status, spinner, keep, go, cancel].forEach(root.addSubview)
         NSLayoutConstraint.activate([
             addressL.topAnchor.constraint(equalTo: root.topAnchor, constant: 16), addressL.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             field.topAnchor.constraint(equalTo: addressL.bottomAnchor, constant: 6),
@@ -586,6 +629,7 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             status.bottomAnchor.constraint(equalTo: go.topAnchor, constant: -12),
             go.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16), go.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
             cancel.trailingAnchor.constraint(equalTo: go.leadingAnchor, constant: -8), cancel.centerYAnchor.constraint(equalTo: go.centerYAnchor),
+            keep.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16), keep.centerYAnchor.constraint(equalTo: go.centerYAnchor),
         ])
     }
 
@@ -653,6 +697,7 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             switch outcome {
             case .mounted(let path):
                 Servers.remember(used.shown)
+                if self.keep.state == .on { Servers.addFavorite(used.shown) }
                 self.window.orderOut(nil)
                 self.field.stringValue = ""
                 self.onMounted?(path)
@@ -676,9 +721,13 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     @objc func addFavorite() {
         guard case .success(let t) = Servers.parse(field.stringValue) else { return }
-        Servers.addFavorite(t.shown)
-        reload()
-        onChange?()
+        add.isEnabled = false
+        // The scheme may be only a guess: ask the port first, so the saved address is the right one.
+        Servers.resolve(t) { [weak self] found in
+            Servers.addFavorite(found.shown)
+            self?.reload()
+            self?.onChange?()
+        }
     }
 
     @objc func removeRow() {
@@ -751,10 +800,10 @@ extension AppDelegate {
         ServerWindow.show(onMounted: { [weak self] path in self?.openShare(path) }, onChange: { [weak self] in self?.refreshSidebars() })
     }
 
-    func openShare(_ path: String) {
+    func openShare(_ path: String, inner: String = "") {
         sidebar.reloadVolumes()
         window.makeKeyAndOrderFront(nil)
-        active.go(URL(fileURLWithPath: path))
+        active.go(URL(fileURLWithPath: path + inner))
         active.focusContent()
         note("Підключено «\(URL(fileURLWithPath: path).lastPathComponent)»")
         refreshSidebars()
@@ -774,16 +823,17 @@ extension AppDelegate {
     }
 
     /// A click on a saved server in the sidebar: no window, straight to the mount.
-    func connectSaved(_ address: String) {
+    /// `inner`: a folder inside the server to open after connecting (a favourite folder on a server).
+    func connectSaved(_ address: String, inner: String = "") {
         guard case .success(let t) = Servers.parse(address) else { return }
-        if let s = Servers.mounted(t.shown, in: sidebar.shares) { active.go(URL(fileURLWithPath: s.path)); return }
+        if let s = Servers.mounted(t.shown, in: sidebar.shares) { active.go(URL(fileURLWithPath: s.path + inner)); return }
         note("Підключаюся до \(t.shown)… Якщо сервер спитає пароль, macOS покаже своє вікно")
         var current: Servers.MountTask?
         current = Servers.mount(t, note: { [weak self] text in self?.note(text) }) { [weak self] outcome in
             guard let self else { return }
             let used = current?.target ?? t
             switch outcome {
-            case .mounted(let p): Servers.remember(used.shown); self.openShare(p)
+            case .mounted(let p): Servers.remember(used.shown); self.openShare(p, inner: inner)
             case .handedOff: Servers.remember(used.shown)
             case .cancelled: self.note("Не підключено")
             case .failed(let why):
@@ -918,6 +968,23 @@ func t33Selftest(base: URL, check: (String, Bool, String) -> Void) {
     Servers.removeRecent("smb://nas.local/Тека5")
     ok("сервер: прибирання з обраних і недавніх", Servers.state.favorites.isEmpty && !Servers.state.recent.contains("smb://nas.local/Тека5"))
 
+    // A favourite written with a wrong guess is corrected by a connection that worked; an old file without «bridges» still reads.
+    Servers.save { $0 = Servers.State(favorites: ["smb://nas.example.com:14149"]) }
+    Servers.remember("ftp://anna@nas.example.com:14149")
+    ok("сервер: обране з хибним smb:// виправляє вдале підключення", Servers.state.favorites == ["ftp://anna@nas.example.com:14149"], "\(Servers.state.favorites)")
+    try? Data("{\"favorites\":[\"smb://a/b\"],\"recent\":[]}".utf8).write(to: Servers.file)
+    Servers.load()
+    ok("сервер: старий файл списку без «bridges» читається", Servers.state.favorites == ["smb://a/b"] && Servers.state.bridges.isEmpty)
+    Servers.save { $0.bridges["nas.example.com-14149"] = "ftp://anna@nas.example.com:14149" }
+    let inside = FTPBridge.mountsDir.path + "/nas.example.com-14149/Public/x"
+    let hit = Servers.bridgeTarget(for: inside)
+    ok("сервер: тека всередині FTP-сервера знає свою адресу", hit?.address == "ftp://anna@nas.example.com:14149" && hit?.inner == "/Public/x"
+       && Servers.bridgeTarget(for: "/Users/x/Documents") == nil, hit.map { "\($0.address) \($0.inner)" } ?? "—")
+    func sniffs(_ a: String) -> Bool { target(a).map(Servers.needsSniff) ?? false }
+    ok("сервер: коли дивитись, що на порту", sniffs("nas.example.com:14149") && sniffs("smb://nas:14149/x") && sniffs("afp://nas:1234/x")
+       && !sniffs("smb://nas/x") && !sniffs("smb://nas:445/x") && !sniffs("ftp://nas:21") && !sniffs("https://nas:5006") && !sniffs("nas.example.com"))
+    Servers.save { $0 = Servers.State() }
+
     // Which mounted share is which address; busy shares explain themselves.
     let shares = [Share(name: "Монтаж", path: "/Volumes/Монтаж", remote: "smb://anna@nas.local/%D0%9C%D0%BE%D0%BD%D1%82%D0%B0%D0%B6", fs: "SMB"),
                   Share(name: "Фото", path: "/Volumes/Фото", remote: "smb://nas.local/Фото", fs: "SMB")]
@@ -955,6 +1022,18 @@ func t33Selftest(base: URL, check: (String, Bool, String) -> Void) {
 /// the list of connected folders, and the unmount. The address must be a server that needs no password (a test one).
 func serverMountCheck(_ address: String) -> Int32 {
     _ = NSApplication.shared
+    // The check lives in its own folder: it must never touch the person's saved servers or their live connections.
+    // (realpath: the mount table names /private/var/…, not /var/…; `resolvingSymlinksInPath` would cut the /private again)
+    let tmp = FileManager.default.temporaryDirectory.path
+    let realTmp = realpath(tmp, nil).map { p -> String in defer { free(p) }; return String(cString: p) } ?? tmp
+    let sandbox = URL(fileURLWithPath: realTmp).appendingPathComponent("rustlift-t33-check-\(getpid())")
+    try? FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+    Servers.file = sandbox.appendingPathComponent("servers.json"); Servers.load()
+    FTPBridge.support = sandbox; FTPBridge.cachesRoot = sandbox.appendingPathComponent("vfs"); FTPBridge.load()
+    defer {
+        FTPBridge.shutdown()
+        if ProcessInfo.processInfo.environment["RUSTLIFT_KEEP_SANDBOX"] == nil { try? FileManager.default.removeItem(at: sandbox) } else { print("тека перевірки: \(sandbox.path)") }
+    }
     guard case .success(let t) = Servers.parse(address) else { print("FAIL адресу не розібрано"); return 1 }
     var outcome: MountOutcome?
     // A test server only: the login comes from the environment, no window is shown (also when the scheme is found out on the way).

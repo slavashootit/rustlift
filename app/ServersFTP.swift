@@ -64,7 +64,9 @@ enum FTPBridge {
     static var support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Rustlift")
     static var mountsDir: URL { support.appendingPathComponent("mounts") }
     static var registryFile: URL { support.appendingPathComponent("bridge-mounts.json") }
-    static var cachesDir: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/Rustlift/vfs") }
+    /// Tests put the cache in their own folder.
+    static var cachesRoot: URL?
+    static var cachesDir: URL { cachesRoot ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/Rustlift/vfs") }
     private(set) static var entries: [Entry] = []
     private static var running: [Int32: Process] = [:]
     private static var watchdog: Timer?
@@ -134,7 +136,9 @@ enum FTPBridge {
         if t.contains("no such host") || t.contains("connection refused") || t.contains("i/o timeout") || t.contains("timeout") || t.contains("no route")
             || t.contains("network is unreachable") || t.contains("connection reset") { return .unreachable }
         if t.contains("550") || t.contains("directory not found") || t.contains("no such file") || t.contains("not exist") { return .notFound }
-        return .other(text.split(separator: "\n").last.map(String.init) ?? text)
+        // The last line that is a complaint, not a notice.
+        let lines = text.split(separator: "\n").map(String.init)
+        return .other(lines.last(where: { $0.contains("ERROR") || $0.contains("CRITICAL") || $0.contains("Failed") }) ?? lines.last ?? text)
     }
 
     static func words(_ f: Failure, host: String, path: String) -> String {
@@ -255,6 +259,7 @@ enum FTPBridge {
                 entries.removeAll { $0.path == entry.path }
                 entries.append(entry)
                 save()
+                Servers.save { $0.bridges[name] = address }
                 startWatchdog()
                 if remember { ServerKeychain.save(host: host, port: port, scheme: scheme, user: user, password: password) }
                 if !plan.secure { Servers.warning = "Сервер не вміє шифрувати з'єднання: логін, пароль і файли йдуть відкритим текстом. Через інтернет так краще не працювати" }
@@ -326,7 +331,34 @@ enum FTPBridge {
             _ = run("/sbin/umount", ["-f", e.path], timeout: 10)
             stop(e)
         }
+        adoptStrays()
         if !entries.isEmpty { startWatchdog() }
+    }
+
+    /// A live connection of ours that the registry forgot (a crash while writing it, an update that killed the app): take it
+    /// back under control instead of leaving a mounted folder nobody can unmount from the sidebar.
+    static func adoptStrays() {
+        let prefix = mountsDir.path + "/"
+        for m in Servers.mountTable() where m.type == "nfs" && m.on.hasPrefix(prefix) && entry(for: m.on) == nil {
+            let pids = run("/usr/bin/pgrep", ["-f", "nfsmount .*" + NSRegularExpression.escapedPattern(for: m.on)], timeout: 5).out
+                .split(separator: "\n").compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
+            guard let pid = pids.first(where: { alive($0) }) else { _ = run("/sbin/umount", ["-f", m.on], timeout: 10); continue }
+            let cmd = run("/bin/ps", ["-o", "command=", "-p", String(pid)], timeout: 5).out
+            let name = (m.on as NSString).lastPathComponent
+            var address = Servers.state.bridges[name] ?? ""
+            if address.isEmpty {
+                let remote = cmd.range(of: #"nfsmount (:s?ftp:\S*)"#, options: .regularExpression).map { String(cmd[$0]).dropFirst(9) } ?? ":ftp:/"
+                let scheme = remote.hasPrefix(":sftp:") ? "sftp" : "ftp"
+                let inner = remote.drop(while: { $0 != "/" })
+                let vol = cmd.range(of: #"--volname (\S+)"#, options: .regularExpression).map { String(cmd[$0]).dropFirst(10) } ?? ""
+                let hostPort = vol.components(separatedBy: " · ").last ?? String(vol)
+                address = hostPort.isEmpty ? "" : "\(scheme)://\(hostPort)\(inner == "/" ? "" : inner)"
+            }
+            guard !address.isEmpty else { continue }
+            entries.append(Entry(path: m.on, address: address, pid: pid, cache: cachesDir.appendingPathComponent(name).path))
+            Servers.save { $0.bridges[name] = address }
+        }
+        save()
     }
 
     /// On quit: every connection is closed, nothing of ours is left running or mounted.
@@ -342,14 +374,17 @@ enum FTPBridge {
     private static func startWatchdog() {
         guard watchdog == nil else { return }
         watchdog = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { _ in
+            // Two ways to lose a connection: rclone died under a live mount, or the mount went and rclone is left running.
             let dead = entries.filter { !alive($0.pid) && isMounted($0.path) }
-            guard !dead.isEmpty else { return }
+            let gone = entries.filter { alive($0.pid) && !isMounted($0.path) }
+            guard !dead.isEmpty || !gone.isEmpty else { return }
             DispatchQueue.global().async {
                 for e in dead { _ = run("/sbin/umount", ["-f", e.path], timeout: 10) }
                 DispatchQueue.main.async {
-                    dead.forEach { stop($0) }
-                    (NSApp.delegate as? AppDelegate)?.note("З'єднання із сервером обірвалося: теку забрано з бічного меню")
+                    (dead + gone).forEach { stop($0) }
+                    (NSApp.delegate as? AppDelegate)?.note("З'єднання із сервером обірвалося: підключись ще раз (⌥⌘K або рядок у бічному меню)")
                     (NSApp.delegate as? AppDelegate)?.sidebar.reloadVolumes()
+                    (NSApp.delegate as? AppDelegate)?.refreshSidebars()
                 }
             }
         }

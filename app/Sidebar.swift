@@ -214,8 +214,10 @@ final class Sidebar: NSView {
         for (i, f) in lib.favorites.enumerated() {
             let url = URL(fileURLWithPath: f.path)
             let here = fm.fileExists(atPath: f.path)
-            item(icon: LibraryController.icon(f), title: LibraryController.displayName(f), right: here ? "" : "у шухляді", selected: here && isCurrent(url),
-                 tip: f.path.replacingOccurrences(of: fm.homeDirectoryForCurrentUser.path, with: "~") + "\nПеретягни — змінити порядок. Правий клік — перейменувати, прибрати з меню",
+            let onServer = !here && Servers.bridgeTarget(for: f.path) != nil
+            item(icon: LibraryController.icon(f), title: LibraryController.displayName(f), right: here ? "" : (onServer ? "сервер" : "у шухляді"), selected: here && isCurrent(url),
+                 tip: (onServer ? "Тека на сервері: клік підключить сервер і відкриє її" : f.path.replacingOccurrences(of: fm.homeDirectoryForCurrentUser.path, with: "~"))
+                     + "\nПеретягни — змінити порядок. Правий клік — перейменувати, прибрати з меню",
                  click: { [weak lib] in lib?.open(f) }, menu: { [weak lib] in lib?.menu(for: f) }, dim: !here, slot: ("favorites", i))
         }
     }

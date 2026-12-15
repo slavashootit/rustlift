@@ -72,8 +72,13 @@ else
   echo "$live" | grep -q "усе гаразд" && ok "FTP: монтується через rclone, читається, від'єднується, rclone зупиняється" || { bad "FTP"; echo "$live"; }
   live=$(RUSTLIFT_TEST_PASSWORD=t timeout 150 "$APP" --server-mount-check "t@127.0.0.1:$fport/Монтаж" 2>&1)
   echo "$live" | grep -q "усе гаразд" && ok "FTP без схеми в адресі: Rustlift сам визначив, що це FTP" || { bad "FTP без схеми"; echo "$live"; }
-  mount | grep -q "Rustlift/mounts" && bad "після FTP лишилась змонтована тека" || ok "після FTP нічого не змонтовано"
-  pgrep -f "rclone nfsmount.*Rustlift/mounts" >/dev/null && bad "після FTP лишився процес rclone" || ok "після FTP не лишилось процесів rclone"
+  live=$(RUSTLIFT_TEST_PASSWORD=t timeout 150 "$APP" --server-mount-check "smb://t@127.0.0.1:$fport/" 2>&1)
+  echo "$live" | grep -q "усе гаразд" && ok "FTP під хибним smb:// у адресі: Rustlift виправив схему за портом" || { bad "FTP під smb://"; echo "$live"; }
+  # Only the check's own folders (rustlift-t33-check-*): a connection of the person's own is none of the validator's business.
+  mount | grep -q "rustlift-t33-check" && bad "після FTP лишилась змонтована тека" || ok "після FTP нічого не змонтовано"
+  pgrep -f "rclone nfsmount.*rustlift-t33-check" >/dev/null && bad "після FTP лишився процес rclone" || ok "після FTP не лишилось процесів rclone"
+  setopt nullglob
+  [[ -n "$(echo ${TMPDIR:-/tmp}/rustlift-t33-check-*(N))" ]] && bad "після перевірок лишилась тимчасова тека" || ok "тимчасових тек не лишилось"
 fi
 
 [[ $fail -eq 0 ]] && echo "T33: усе зелене" || echo "T33: є помилки"

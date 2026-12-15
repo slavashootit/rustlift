@@ -209,6 +209,9 @@ final class LibraryController {
         if FileManager.default.fileExists(atPath: f.path) {
             app.active.go(URL(fileURLWithPath: f.path))
             app.active.focusContent()
+        } else if let server = Servers.bridgeTarget(for: f.path) {
+            // A folder on an FTP/SFTP server that is not connected now: connect, then open it.
+            app.connectSaved(server.address, inner: server.inner)
         } else if f.path.hasPrefix("/Volumes/") {
             let disk = f.path.split(separator: "/").dropFirst().first.map(String.init) ?? "Диск"
             app.noteStatus("\(disk) у шухляді — підключи диск")
