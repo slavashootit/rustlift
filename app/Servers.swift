@@ -888,33 +888,68 @@ extension AppDelegate {
         let affected = allPanes.filter { $0.tab.url.path == s.path || $0.tab.url.path.hasPrefix(s.path + "/") }
         affected.forEach { $0.go(FileManager.default.homeDirectoryForCurrentUser) }
         note("Від'єдную «\(s.name)»…")
+        let bridge = FTPBridge.entry(for: s.path)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var result = Servers.tryUnmount(s, force: force)
             var tries = 0
             while !force, case .busy = result, tries < 5 { usleep(800_000); tries += 1; result = Servers.tryUnmount(s, force: false) }
+            // Still busy. For an FTP/SFTP folder the only thing a forced disconnect can lose is what is still being sent to the
+            // server: if nothing is, there is nothing to ask about.
+            var pending: Int?
+            var quietForce = false
+            if !force, case .busy = result, let bridge {
+                pending = FTPBridge.pendingUploads(bridge)
+                if pending == 0 { result = Servers.tryUnmount(s, force: true); quietForce = true }
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch result {
                 case .done:
                     Servers.afterUnmount(s)
-                    self.note("«\(s.name)» від'єднано\(affected.isEmpty ? "" : ". Панель на ній перейшла в Домівку")")
+                    self.note("«\(s.name)» від'єднано\(affected.isEmpty ? "" : ". Панель на ній перейшла в Домівку")\(quietForce ? " (диск тримали служби macOS, але на сервер уже нічого не вантажилось)" : "")")
                 case .busy(let who):
                     NSSound.beep()
                     self.note("«\(s.name)» зайнята")
                     let a = NSAlert()
                     a.alertStyle = .warning
                     a.messageText = "«\(s.name)» зайнята"
-                    let by = who.isEmpty ? "Хтось тримає на ній відкриті файли." : "Її тримають: \(who.joined(separator: ", "))."
-                    a.informativeText = "\(by) Закрий їх і спробуй ще раз або від'єднай примусово: файли, що ще не дійшли до сервера, можуть загубитися."
-                    a.addButton(withTitle: "Скасувати")
-                    a.addButton(withTitle: "Від'єднати примусово")
-                    a.beginSheetModal(for: self.window) { r in if r == .alertSecondButtonReturn { self.disconnect(s, force: true) } }
+                    let by = who.isEmpty ? "Хтось тримає на ній відкриті файли (Spotlight і служби macOS у списку не видно)." : "Її тримають: \(who.joined(separator: ", "))."
+                    if let n = pending, n > 0 {
+                        a.messageText = "На «\(s.name)» ще вантажаться файли: \(n)"
+                        a.informativeText = "Їх відправляють на сервер. Дочекайся кінця, і диск від'єднається сам. Примусове від'єднання обірве вантаження."
+                        a.addButton(withTitle: "Дочекатися й від'єднати")
+                        a.addButton(withTitle: "Від'єднати примусово")
+                        a.addButton(withTitle: "Скасувати")
+                        a.beginSheetModal(for: self.window) { r in
+                            if r == .alertFirstButtonReturn, let bridge { self.waitForUploads(bridge, then: s) }
+                            else if r == .alertSecondButtonReturn { self.disconnect(s, force: true) }
+                        }
+                    } else {
+                        a.informativeText = "\(by) Закрий їх і спробуй ще раз або від'єднай примусово: файли, що ще не дійшли до сервера, можуть загубитися."
+                        a.addButton(withTitle: "Скасувати")
+                        a.addButton(withTitle: "Від'єднати примусово")
+                        a.beginSheetModal(for: self.window) { r in if r == .alertSecondButtonReturn { self.disconnect(s, force: true) } }
+                    }
                 case .failed(let why):
                     self.note(why)
                 }
                 self.sidebar.reloadVolumes()
                 self.refreshSidebars()
             }
+        }
+    }
+
+    /// Waits (up to five minutes) until rclone has sent everything, then disconnects.
+    func waitForUploads(_ e: FTPBridge.Entry, then s: Share) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let deadline = Date().addingTimeInterval(300)
+            var left = FTPBridge.pendingUploads(e) ?? 0
+            while left > 0, Date() < deadline {
+                DispatchQueue.main.async { self?.note("Вантажу на сервер: лишилось \(left)…") }
+                sleep(1)
+                left = FTPBridge.pendingUploads(e) ?? 0
+            }
+            DispatchQueue.main.async { self?.disconnect(s, force: true) }
         }
     }
 
@@ -1141,6 +1176,20 @@ func serverMountCheck(_ address: String) -> Int32 {
         if case .busy(let who) = busy { say(who.contains("Rustlift"), "зайняту теку не від'єднує й називає, хто її тримає: \(who.joined(separator: ", "))") }
         else { say(false, "зайняту теку не мало бути видно від'єднаною: \(busy)") }
         let bridged = FTPBridge.entry(for: share.path)
+        if let bridged {
+            say(FTPBridge.pendingUploads(bridged) == 0, "черга вантажень на сервер порожня, коли нічого не пишемо")
+            // A file written into the folder waits a few seconds in rclone's queue, then goes to the server.
+            let up = URL(fileURLWithPath: share.path).appendingPathComponent("rustlift-check-upload.txt")
+            try? "x".write(to: up, atomically: false, encoding: .utf8)
+            let queued = FTPBridge.pendingUploads(bridged) ?? -1
+            say(queued >= 1, "записаний файл стоїть у черзі вантажень: \(queued)")
+            var left = queued
+            let drain = Date().addingTimeInterval(20)
+            while left != 0, Date() < drain { sleep(1); left = FTPBridge.pendingUploads(bridged) ?? -1 }
+            say(left == 0, "черга спорожніла: файл дійшов на сервер")
+            try? FileManager.default.removeItem(at: up)
+            sleep(6)
+        }
         let why = Servers.unmount(share)
         if let bridged {
             say(!FileManager.default.fileExists(atPath: bridged.path) && !FileManager.default.fileExists(atPath: bridged.cache) && kill(bridged.pid, 0) != 0,

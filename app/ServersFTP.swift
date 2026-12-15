@@ -59,6 +59,8 @@ enum FTPBridge {
         var address: String
         var pid: Int32
         var cache: String
+        /// rclone's remote-control socket (owner only): it tells what is still being sent to the server.
+        var rc: String?
     }
 
     static var support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Rustlift")
@@ -226,11 +228,13 @@ enum FTPBridge {
                 try fm.createDirectory(at: cache, withIntermediateDirectories: true)
             } catch { finish(.failed("Не вдалося створити теку для підключення: \(error.localizedDescription)")); return }
             let logFile = cache.appendingPathComponent("rclone.log")
+            let sock = NSTemporaryDirectory() + "rl-" + String(UUID().uuidString.prefix(8)) + ".sock"
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: bin)
             proc.arguments = ["nfsmount", remote + inner, mp.path, "--vfs-cache-mode", "writes", "--cache-dir", cache.path,
                               "--volname", Servers.title(address), "--dir-cache-time", "30s", "--contimeout", "15s", "--timeout", "60s",
-                              "--retries", "2", "--low-level-retries", "2", "--log-file", logFile.path, "--log-level", "NOTICE"]
+                              "--retries", "2", "--low-level-retries", "2", "--log-file", logFile.path, "--log-level", "NOTICE",
+                              "--rc", "--rc-addr", "unix://" + sock, "--rc-no-auth"]
             proc.environment = environment(base.merging(plan.env) { _, n in n })
             proc.standardOutput = FileHandle.nullDevice; proc.standardError = FileHandle.nullDevice
             proc.standardInput = FileHandle.nullDevice
@@ -254,7 +258,7 @@ enum FTPBridge {
                 finish(.failed(log.isEmpty ? "rclone не зміг змонтувати сервер за 30 с" : words(f, host: host, path: path)))
                 return
             }
-            let entry = Entry(path: mp.path, address: address, pid: proc.processIdentifier, cache: cache.path)
+            let entry = Entry(path: mp.path, address: address, pid: proc.processIdentifier, cache: cache.path, rc: sock)
             DispatchQueue.main.async {
                 entries.removeAll { $0.path == entry.path }
                 entries.append(entry)
@@ -319,6 +323,16 @@ enum FTPBridge {
 
     static func finishUnmount(_ e: Entry) { stop(e) }
 
+    /// How many files rclone still has to send to the server (`nil`: it could not be asked). Safe off the main thread.
+    static func pendingUploads(_ e: Entry) -> Int? {
+        guard let rc = e.rc, alive(e.pid) else { return nil }
+        let r = run("/usr/bin/curl", ["-s", "-m", "4", "--unix-socket", rc, "-X", "POST", "-H", "Content-Type: application/json", "-d", "{}",
+                                      "http://localhost/vfs/queue"], timeout: 8)
+        guard r.status == 0, let d = r.out.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let q = j["queue"] as? [Any] else { return nil }
+        return q.count
+    }
+
     private static func stop(_ e: Entry) {
         if alive(e.pid) {
             kill(e.pid, SIGTERM)
@@ -326,6 +340,7 @@ enum FTPBridge {
             if alive(e.pid) { kill(e.pid, SIGKILL) }
         }
         running[e.pid] = nil
+        if let rc = e.rc { try? FileManager.default.removeItem(atPath: rc) }
         try? FileManager.default.removeItem(atPath: e.cache)
         try? FileManager.default.removeItem(atPath: e.path)
         entries.removeAll { $0.path == e.path }
@@ -353,6 +368,7 @@ enum FTPBridge {
             guard let pid = pids.first(where: { alive($0) }) else { _ = run("/sbin/umount", ["-f", m.on], timeout: 10); continue }
             let cmd = run("/bin/ps", ["-o", "command=", "-p", String(pid)], timeout: 5).out
             let name = (m.on as NSString).lastPathComponent
+            let rc = cmd.range(of: #"--rc-addr unix://(\S+)"#, options: .regularExpression).map { String(cmd[$0]).dropFirst(18) }.map(String.init)
             var address = Servers.state.bridges[name] ?? ""
             if address.isEmpty {
                 let remote = cmd.range(of: #"nfsmount (:s?ftp:\S*)"#, options: .regularExpression).map { String(cmd[$0]).dropFirst(9) } ?? ":ftp:/"
@@ -363,7 +379,7 @@ enum FTPBridge {
                 address = hostPort.isEmpty ? "" : "\(scheme)://\(hostPort)\(inner == "/" ? "" : inner)"
             }
             guard !address.isEmpty else { continue }
-            entries.append(Entry(path: m.on, address: address, pid: pid, cache: cachesDir.appendingPathComponent(name).path))
+            entries.append(Entry(path: m.on, address: address, pid: pid, cache: cachesDir.appendingPathComponent(name).path, rc: rc))
             Servers.save { $0.bridges[name] = address }
         }
         save()
