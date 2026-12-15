@@ -439,6 +439,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
             guard let self, let v = self.sidebar.volumes.first(where: { $0.path == url.path }) else { return }
             self.ejector.eject(v)
         }
+        // T33: network folders and saved servers under the disks.
+        sidebar.onConnect = { [weak self] in self?.showServers() }
+        sidebar.onServer = { [weak self] address in self?.connectSaved(address) }
+        sidebar.shareMenu = { [weak self] s in self?.shareMenu(for: s) }
+        sidebar.serverMenu = { [weak self] a in self?.serverMenu(for: a) }
         sidebar.cassetteMenu = { [weak self] v in
             guard let self else { return nil }
             return self.ejector.menu(for: v, open: { [weak self] in self?.active.go(URL(fileURLWithPath: v.path)) },
@@ -1258,6 +1263,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
         let here = active.tab.url.standardizedFileURL.path
         let pick = vols.first { sel.count == 1 && sel[0] == $0.path }
             ?? vols.filter { here == $0.path || here.hasPrefix($0.path + "/") }.max { $0.path.count < $1.path.count }
+        // A connected network folder: ⌘E unmounts it, as the eject button does for a disk.
+        if pick == nil, let s = sidebar.shares.first(where: { sel.count == 1 && sel[0] == $0.path }) ?? Servers.share(containing: here, in: sidebar.shares) {
+            disconnect(s); return
+        }
         guard let v = pick else { note("Ця панель не на знімному диску — натисни ⏏ на касеті диска в боковому меню"); NSSound.beep(); return }
         ejector.eject(v)
     }
@@ -1298,6 +1307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
         var c = PaletteContext(acts: Actions.all(self), pane: active, selection: sel)
         c.volumes = sidebar.volumes
         c.disks = diskActions()
+        c.servers = serverActions()
         c.projects = library.projects
         c.convert = { [weak self] urls, o in self?.convert(urls, o) }
         c.window = { [weak self] in self?.window }

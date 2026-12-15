@@ -1,0 +1,792 @@
+// «Підключитися до сервера» (T33), як у Finder: адреса → macOS сама питає логін і пароль (Звʼязка ключів) і монтує теку
+// в /Volumes. Rustlift паролів не бачить і не зберігає: у списку лише адреси без пароля.
+import AppKit
+import NetFS
+
+/// What the person typed, made into something the system can mount.
+struct ServerTarget: Equatable {
+    /// `smb://nas.local/Монтаж` — without a password, path percent-encoded.
+    let url: URL
+    let user: String?
+    /// Only for this one mount, never written anywhere.
+    let password: String?
+
+    /// The address as it is shown and remembered: no password, readable Cyrillic.
+    var shown: String { Servers.display(url) }
+}
+
+enum ServerError: Error, Equatable {
+    case empty
+    case scheme(String)
+    case host
+    var text: String {
+        switch self {
+        case .empty: return "Впиши адресу сервера, наприклад smb://192.168.1.10/Монтаж"
+        case .scheme(let s):
+            switch s {
+            case "sftp", "ssh": return "SFTP macOS не підключає як диск — навіть Finder. Підходять smb://, afp://, nfs://, http(s):// (WebDAV)"
+            case "ftp", "ftps": return "FTP macOS більше не підключає як диск. Підходять smb://, afp://, nfs://, http(s):// (WebDAV)"
+            default: return "Схема «\(s)://» не підходить. Підходять smb://, afp://, nfs://, http(s):// (WebDAV), vnc://"
+            }
+        case .host: return "У адресі нема імені чи IP сервера. Приклад: smb://192.168.1.10/Монтаж"
+        }
+    }
+}
+
+/// A network folder that is mounted right now.
+struct Share: Equatable {
+    let name: String
+    let path: String
+    /// `smb://nas.local/Монтаж` as the system remembers it.
+    let remote: String
+    let fs: String
+}
+
+/// How a mount attempt ended.
+enum MountOutcome: Equatable {
+    case mounted(String)
+    /// Not a disk (vnc://): the system opened it.
+    case handedOff
+    case cancelled
+    case failed(String)
+}
+
+enum Servers {
+    struct State: Codable, Equatable {
+        var favorites: [String] = []
+        var recent: [String] = []
+    }
+
+    static let schemes: Set<String> = ["smb", "afp", "nfs", "http", "https", "vnc"]
+    static let recentLimit = 10
+
+    static var file = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Rustlift/servers.json")
+    private(set) static var state = State()
+
+    static func load() {
+        guard let d = try? Data(contentsOf: file), let s = try? JSONDecoder().decode(State.self, from: d) else { state = State(); return }
+        state = s
+    }
+
+    static func save(_ change: (inout State) -> Void) {
+        change(&state)
+        state.recent = Array(state.recent.prefix(recentLimit))
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? enc.encode(state).write(to: file, options: .atomic)
+    }
+
+    // MARK: address
+
+    /// «192.168.1.10/Монтаж», «\\nas\Монтаж», «smb://user:пароль@nas.local/Монтаж» → a target the system can mount.
+    static func parse(_ raw: String) -> Result<ServerTarget, ServerError> {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return .failure(.empty) }
+        // A Windows address: \\server\share
+        if s.hasPrefix("\\\\") { s = "smb://" + s.dropFirst(2).replacingOccurrences(of: "\\", with: "/") }
+        if !s.contains("://") { s = "smb://" + s }
+        guard let sep = s.range(of: "://") else { return .failure(.empty) }
+        let scheme = s[s.startIndex..<sep.lowerBound].lowercased()
+        guard schemes.contains(scheme) else { return .failure(.scheme(scheme)) }
+        let rest = String(s[sep.upperBound...])
+        let slash = rest.firstIndex(of: "/") ?? rest.endIndex
+        var authority = String(rest[rest.startIndex..<slash])
+        let tail = String(rest[slash...])
+        var user: String?, pass: String?
+        if let at = authority.lastIndex(of: "@") {
+            let cred = String(authority[authority.startIndex..<at])
+            authority = String(authority[authority.index(after: at)...])
+            if let colon = cred.firstIndex(of: ":") {
+                user = String(cred[cred.startIndex..<colon]); pass = String(cred[cred.index(after: colon)...])
+            } else { user = cred }
+        }
+        let host = authority.hasPrefix("[") ? authority : String(authority.split(separator: ":", maxSplits: 1).first ?? "")
+        guard !host.isEmpty else { return .failure(.host) }
+        let path = encodePath(tail)
+        let userPart = user.flatMap { $0.isEmpty ? nil : encodeUser($0) }.map { $0 + "@" } ?? ""
+        guard let url = URL(string: "\(scheme)://\(userPart)\(authority)\(path)") else { return .failure(.host) }
+        return .success(ServerTarget(url: url, user: user.flatMap { $0.isEmpty ? nil : $0.removingPercentEncoding ?? $0 },
+                                     password: pass.flatMap { $0.isEmpty ? nil : $0.removingPercentEncoding ?? $0 }))
+    }
+
+    /// Cyrillic and spaces get percent-encoded once; an address that is already encoded stays as it is.
+    static func encodePath(_ p: String) -> String {
+        let t = p.count > 1 && p.hasSuffix("/") ? String(p.dropLast()) : p
+        if t.range(of: "%[0-9A-Fa-f]{2}", options: .regularExpression) != nil { return t }
+        return t.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? t
+    }
+
+    private static func encodeUser(_ u: String) -> String {
+        if u.range(of: "%[0-9A-Fa-f]{2}", options: .regularExpression) != nil { return u }
+        return u.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? u
+    }
+
+    /// `smb://nas.local/Монтаж` for people (the stored form stays encoded).
+    static func display(_ url: URL) -> String { url.absoluteString.removingPercentEncoding ?? url.absoluteString }
+
+    /// (host, folder) of an address in any spelling — encoded or readable, with or without user and scheme.
+    static func split(_ address: String) -> (host: String, path: String) {
+        var rest = address
+        if let r = rest.range(of: "://") { rest = String(rest[r.upperBound...]) }
+        let slash = rest.firstIndex(of: "/") ?? rest.endIndex
+        var auth = String(rest[rest.startIndex..<slash])
+        var path = String(rest[slash...])
+        if let at = auth.lastIndex(of: "@") { auth = String(auth[auth.index(after: at)...]) }
+        let host = auth.hasPrefix("[") ? auth : String(auth.split(separator: ":", maxSplits: 1).first ?? "")
+        path = path.removingPercentEncoding ?? path
+        while path.hasSuffix("/") { path.removeLast() }
+        return (host, path)
+    }
+
+    /// «Монтаж · nas.local» for the sidebar; the host alone when there is no folder in the address.
+    static func title(_ address: String) -> String {
+        let (host, path) = split(address)
+        guard let last = path.split(separator: "/").last else { return host.isEmpty ? address : host }
+        return "\(last) · \(host)"
+    }
+
+    /// host + folder, lower-case, no user and no scheme: the key two spellings of one server share.
+    static func key(_ address: String) -> String {
+        let (host, path) = split(address)
+        return host.lowercased() + path.lowercased()
+    }
+
+    // MARK: lists
+
+    static func isFavorite(_ address: String) -> Bool { state.favorites.contains { key($0) == key(address) } }
+
+    static func addFavorite(_ address: String) {
+        guard !isFavorite(address) else { return }
+        save { $0.favorites.append(address) }
+    }
+
+    static func removeFavorite(_ address: String) { save { $0.favorites.removeAll { key($0) == key(address) } } }
+
+    static func removeRecent(_ address: String) { save { $0.recent.removeAll { key($0) == key(address) } } }
+
+    static func remember(_ address: String) {
+        save { s in
+            s.recent.removeAll { key($0) == key(address) }
+            s.recent.insert(address, at: 0)
+        }
+    }
+
+    static func clearRecent() { save { $0.recent = [] } }
+
+    /// The list in the window: favourites first, then recent ones that are not favourites.
+    static var rows: [(address: String, favorite: Bool)] {
+        state.favorites.map { ($0, true) } + state.recent.filter { r in !isFavorite(r) }.map { ($0, false) }
+    }
+
+    // MARK: what is mounted
+
+    /// File systems of network folders, and the name the person knows them by.
+    static let remoteTypes: [String: String] = ["smbfs": "SMB", "afpfs": "AFP", "nfs": "NFS", "webdav": "WebDAV"]
+
+    /// Network folders mounted under /Volumes, read straight from the mount table: it is exact the moment a mount
+    /// happens (the system's list of volumes lags behind), and it never waits for a server.
+    static func shares() -> [Share] {
+        var table: UnsafeMutablePointer<statfs>?
+        let n = getmntinfo(&table, MNT_NOWAIT)
+        guard n > 0, let table else { return [] }
+        func text<T>(_ field: T) -> String {
+            var f = field
+            return withUnsafeBytes(of: &f) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        }
+        var out: [Share] = []
+        for i in 0..<Int(n) {
+            let type = text(table[i].f_fstypename)
+            let on = text(table[i].f_mntonname)
+            guard let label = remoteTypes[type], on.hasPrefix("/Volumes/"), !on.dropFirst(9).hasPrefix(".") else { continue }
+            let url = URL(fileURLWithPath: on)
+            let remote = (try? url.resourceValues(forKeys: [.volumeURLForRemountingKey]))?.volumeURLForRemounting?.absoluteString
+                ?? remoteAddress(type: type, from: text(table[i].f_mntfromname))
+            out.append(Share(name: url.lastPathComponent, path: on, remote: remote, fs: label))
+        }
+        return out.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// The address behind a mount-table line, when the system will not say it: «//user@host/share», «host:/export», a WebDAV URL.
+    static func remoteAddress(type: String, from: String) -> String {
+        switch type {
+        case "smbfs": return "smb:" + from.replacingOccurrences(of: "GUEST:@", with: "")
+        case "nfs": if let c = from.firstIndex(of: ":") { return "nfs://" + from[from.startIndex..<c] + from[from.index(after: c)...] } else { return "" }
+        case "webdav": return from
+        default: return ""
+        }
+    }
+
+    /// The mounted share this address already is, if any.
+    static func mounted(_ address: String, in list: [Share]) -> Share? { list.first { !$0.remote.isEmpty && key($0.remote) == key(address) } }
+
+    /// The share a folder lies on.
+    static func share(containing path: String, in list: [Share]) -> Share? {
+        list.filter { path == $0.path || path.hasPrefix($0.path + "/") }.max { $0.path.count < $1.path.count }
+    }
+
+    // MARK: mount
+
+    /// Human words for what NetFS answered (errno values, or the system's own cancel).
+    static func explain(_ code: Int32, address: String) -> String {
+        switch code {
+        case 80, 81, 13, 1: return "Сервер не пустив: логін чи пароль не підійшли. Спробуй ще раз — macOS спитає знову"
+        case 2, 6, 22: return "На сервері нема такої теки чи спільного доступу. Перевір кінець адреси: «\(display(URL(string: address) ?? URL(fileURLWithPath: "/")))»"
+        case 60, 61, 64, 65, 51, 50, 57: return "Сервер не відповідає. Перевір адресу, що він увімкнений і що Мак у тій самій мережі"
+        case 17: return "Ця тека вже підключена"
+        default: return "Не вдалося підключитися (\(String(cString: strerror(code))), код \(code))"
+        }
+    }
+
+    typealias Request = UnsafeMutableRawPointer
+
+    /// Starts the mount; macOS shows its own sign-in window when the server wants one. `done` runs on the main thread.
+    @discardableResult
+    static func mount(_ t: ServerTarget, allowUI: Bool = true, guest: Bool = false, done: @escaping (MountOutcome) -> Void) -> Request? {
+        if t.url.scheme == "vnc" {
+            // Screen sharing is not a disk: hand it to the system.
+            done(NSWorkspace.shared.open(t.url) ? .handedOff : .failed("Не вдалося відкрити «Спільний екран»"))
+            return nil
+        }
+        let open = NSMutableDictionary()
+        // Tests pass `allowUI: false`: no system window, so nothing waits for a click.
+        open["UIOption"] = allowUI ? "AllowUI" : "NoUI"
+        if guest { open["Guest"] = true }
+        let mountOptions = NSMutableDictionary()
+        var req: Request?
+        let address = t.url.absoluteString
+        let rc = NetFSMountURLAsync(t.url as CFURL, nil, t.user as CFString?, t.password as CFString?, open, mountOptions, &req,
+                                    DispatchQueue.main) { status, _, mountpoints in
+            DispatchQueue.main.async {
+                let points = (mountpoints as? [String]) ?? []
+                if status == 0 || status == 17, let p = points.first ?? mounted(address, in: shares())?.path {
+                    done(.mounted(p))
+                } else if status == 89 || status == -128 {
+                    done(.cancelled)
+                } else {
+                    done(.failed(explain(status, address: address)))
+                }
+            }
+        }
+        if rc != 0 { done(.failed(explain(rc, address: address))); return nil }
+        return req
+    }
+
+    static func cancel(_ r: Request?) { if let r { NetFSMountURLCancel(r) } }
+
+    /// Unmount a share; busy ones answer with a reason in words.
+    static func unmount(_ s: Share) -> String? {
+        do { try NSWorkspace.shared.unmountAndEjectDevice(at: URL(fileURLWithPath: s.path)); return nil } catch {
+            return "«\(s.name)» зайнята: закрий файли з неї й спробуй ще раз"
+        }
+    }
+}
+
+// MARK: - the window
+
+final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate {
+    static var shared: ServerWindow?
+    let window: ToolWindow
+    let field = NSTextField()
+    private let table = NSTableView()
+    private let status = label("", T.ui(11.5), T.muted)
+    private let go = NSButton()
+    private let cancel = NSButton()
+    private let spinner = NSProgressIndicator()
+    private let add = NSButton()
+    private let remove = NSButton()
+    private var rows: [(address: String, favorite: Bool)] = []
+    private var request: Servers.Request?
+    private var busy = false
+    private var hasError = false
+    /// Each attempt has a number; a late answer of an attempt that was stopped is ignored.
+    private var attempt = 0
+    /// Called with the mount point when a share is connected.
+    var onMounted: ((String) -> Void)?
+    /// The saved list changed: the sidebar draws it too.
+    var onChange: (() -> Void)?
+
+    static func show(onMounted: @escaping (String) -> Void, onChange: @escaping () -> Void = {}) {
+        Servers.load()
+        let w = shared ?? ServerWindow()
+        shared = w
+        w.onMounted = onMounted
+        w.onChange = onChange
+        w.reload()
+        if !w.window.isVisible { w.window.center() }
+        w.window.makeKeyAndOrderFront(nil)
+        w.window.makeFirstResponder(w.field)
+    }
+
+    override init() {
+        window = ToolWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 420), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        super.init()
+        window.title = "Підключитися до сервера"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        let root = Fill(T.bg)
+        window.contentView = root
+
+        let addressL = label("Адреса сервера", T.ui(11.5, .semibold), T.muted)
+        field.placeholderString = "smb://192.168.1.10/Монтаж"
+        field.font = T.digits(13)
+        field.delegate = self
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.setAccessibilityLabel("Адреса сервера")
+        field.target = self; field.action = #selector(connect)
+        let hint = NSTextField(wrappingLabelWithString: "Підходять smb://, afp://, nfs://, http(s):// (WebDAV) і vnc://. Логін і пароль спитає сама macOS і збереже в Звʼязці ключів — Rustlift їх не бачить.")
+        hint.font = T.ui(11.5); hint.textColor = T.muted
+        hint.translatesAutoresizingMaskIntoConstraints = false
+        let listL = label("Обрані й недавні", T.ui(11.5, .semibold), T.muted)
+
+        let col = NSTableColumn(identifier: .init("a")); col.title = "Сервери"
+        table.addTableColumn(col)
+        table.headerView = nil
+        table.rowHeight = 28
+        table.dataSource = self; table.delegate = self
+        table.target = self; table.doubleAction = #selector(connectRow)
+        table.backgroundColor = .clear
+        table.setAccessibilityLabel("Обрані й недавні сервери")
+        let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.drawsBackground = false
+        scroll.borderType = .lineBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        func small(_ b: NSButton, _ symbolName: String, _ tip: String, _ sel: Selector) {
+            b.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tip)
+            b.bezelStyle = .smallSquare; b.target = self; b.action = sel; b.toolTip = tip
+            b.setAccessibilityLabel(tip)
+            b.translatesAutoresizingMaskIntoConstraints = false
+        }
+        small(add, "plus", "Додати адресу з поля в обрані", #selector(addFavorite))
+        small(remove, "minus", "Прибрати виділений рядок зі списку", #selector(removeRow))
+        status.lineBreakMode = .byTruncatingTail
+        status.maximumNumberOfLines = 2
+        // A long line must never widen the window.
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        spinner.style = .spinning; spinner.controlSize = .small; spinner.isDisplayedWhenStopped = false
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+
+        go.title = "Підключитися"; go.bezelStyle = .rounded; go.keyEquivalent = "\r"; go.target = self; go.action = #selector(connect)
+        cancel.title = "Скасувати"; cancel.bezelStyle = .rounded; cancel.keyEquivalent = "\u{1b}"; cancel.target = self; cancel.action = #selector(close)
+        [go, cancel].forEach { $0.translatesAutoresizingMaskIntoConstraints = false }
+
+        [addressL, field, hint, listL, scroll, add, remove, status, spinner, go, cancel].forEach(root.addSubview)
+        NSLayoutConstraint.activate([
+            addressL.topAnchor.constraint(equalTo: root.topAnchor, constant: 16), addressL.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            field.topAnchor.constraint(equalTo: addressL.bottomAnchor, constant: 6),
+            field.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16), field.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            hint.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 6),
+            hint.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16), hint.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            listL.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 16), listL.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            scroll.topAnchor.constraint(equalTo: listL.bottomAnchor, constant: 6),
+            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16), scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            scroll.bottomAnchor.constraint(equalTo: add.topAnchor, constant: -6),
+            add.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16), add.widthAnchor.constraint(equalToConstant: 26),
+            add.heightAnchor.constraint(equalToConstant: 22),
+            remove.leadingAnchor.constraint(equalTo: add.trailingAnchor, constant: 4), remove.widthAnchor.constraint(equalToConstant: 26),
+            remove.heightAnchor.constraint(equalToConstant: 22), remove.centerYAnchor.constraint(equalTo: add.centerYAnchor),
+            add.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -10),
+            spinner.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16), spinner.centerYAnchor.constraint(equalTo: status.centerYAnchor),
+            status.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16), status.trailingAnchor.constraint(equalTo: spinner.leadingAnchor, constant: -8),
+            status.bottomAnchor.constraint(equalTo: go.topAnchor, constant: -12),
+            go.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16), go.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            cancel.trailingAnchor.constraint(equalTo: go.leadingAnchor, constant: -8), cancel.centerYAnchor.constraint(equalTo: go.centerYAnchor),
+        ])
+    }
+
+    func reload() {
+        rows = Servers.rows
+        table.reloadData()
+        refreshButtons()
+        if !busy { setStatus(rows.isEmpty ? "Список порожній: тут зʼявляться недавні сервери. «＋» робить адресу обраною" : "Клік по рядку — підставити адресу, подвійний — підключитися", error: false) }
+    }
+
+    private func setStatus(_ s: String, error: Bool) {
+        status.stringValue = s
+        status.textColor = error ? T.bad : T.muted
+        hasError = error
+    }
+
+    private func refreshButtons() {
+        let typed = field.stringValue.trimmingCharacters(in: .whitespaces)
+        var canAdd = false
+        if !typed.isEmpty, case .success(let t) = Servers.parse(typed) { canAdd = !Servers.isFavorite(t.shown) }
+        add.isEnabled = canAdd && !busy
+        remove.isEnabled = table.selectedRow >= 0 && !busy
+        go.isEnabled = !busy
+        field.isEnabled = !busy
+    }
+
+    // MARK: actions
+
+    @objc func connect() {
+        guard !busy else { return }
+        switch Servers.parse(field.stringValue) {
+        case .failure(let e): setStatus(e.text, error: true); window.makeFirstResponder(field)
+        case .success(let t): start(t)
+        }
+    }
+
+    func start(_ t: ServerTarget) {
+        busy = true
+        attempt += 1
+        let mine = attempt
+        spinner.startAnimation(nil)
+        setStatus("Підключаюся до \(t.shown)… Якщо сервер спитає пароль, macOS покаже своє вікно", error: false)
+        cancel.title = "Зупинити"
+        refreshButtons()
+        request = Servers.mount(t) { [weak self] outcome in
+            guard let self, mine == self.attempt else { return }
+            self.busy = false
+            self.request = nil
+            self.spinner.stopAnimation(nil)
+            self.cancel.title = "Скасувати"
+            switch outcome {
+            case .mounted(let path):
+                Servers.remember(t.shown)
+                self.window.orderOut(nil)
+                self.field.stringValue = ""
+                self.onMounted?(path)
+            case .handedOff:
+                Servers.remember(t.shown)
+                self.window.orderOut(nil)
+            case .cancelled:
+                self.setStatus("Не підключено", error: false)
+            case .failed(let why):
+                self.setStatus(why, error: true)
+            }
+            self.reload()
+        }
+    }
+
+    @objc func connectRow() {
+        let i = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
+        guard rows.indices.contains(i) else { return }
+        field.stringValue = rows[i].address
+        connect()
+    }
+
+    @objc func addFavorite() {
+        guard case .success(let t) = Servers.parse(field.stringValue) else { return }
+        Servers.addFavorite(t.shown)
+        reload()
+        onChange?()
+    }
+
+    @objc func removeRow() {
+        let i = table.selectedRow
+        guard rows.indices.contains(i) else { return }
+        let r = rows[i]
+        if r.favorite { Servers.removeFavorite(r.address) } else { Servers.removeRecent(r.address) }
+        reload()
+        onChange?()
+    }
+
+    @objc func close() {
+        if busy { stop(); return }
+        window.orderOut(nil)
+    }
+
+    /// «Зупинити»: the attempt is dropped at once, without waiting for the system to answer (it may be showing its own window).
+    private func stop() {
+        Servers.cancel(request)
+        attempt += 1
+        request = nil
+        busy = false
+        spinner.stopAnimation(nil)
+        cancel.title = "Скасувати"
+        reload()
+        setStatus("Підключення зупинено", error: false)
+    }
+
+    // MARK: table
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func tableView(_ tableView: NSTableView, viewFor c: NSTableColumn?, row: Int) -> NSView? {
+        let r = rows[row]
+        let v = NSTableCellView()
+        let ic = symbol(r.favorite ? "star.fill" : "clock", 12, r.favorite ? T.accent : T.muted)
+        let l = label(r.address, T.digits(12.5), T.fg)
+        l.lineBreakMode = .byTruncatingMiddle
+        [ic, l].forEach(v.addSubview)
+        NSLayoutConstraint.activate([
+            ic.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 6), ic.centerYAnchor.constraint(equalTo: v.centerYAnchor),
+            ic.widthAnchor.constraint(equalToConstant: 16),
+            l.leadingAnchor.constraint(equalTo: ic.trailingAnchor, constant: 8), l.centerYAnchor.constraint(equalTo: v.centerYAnchor),
+            l.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor, constant: -6),
+        ])
+        v.setAccessibilityLabel("\(r.favorite ? "Обраний" : "Недавній") сервер \(r.address)")
+        return v
+    }
+    func tableViewSelectionDidChange(_ n: Notification) {
+        let i = table.selectedRow
+        if rows.indices.contains(i), !busy { field.stringValue = rows[i].address }
+        refreshButtons()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        if !busy { refreshButtons(); if hasError { reload() } }
+    }
+
+    func windowWillClose(_ notification: Notification) { if busy { stop() } }
+}
+
+// MARK: - the app side: menus, palette, sidebar, opening
+
+extension AppDelegate {
+    /// ⌥⌘K / «Перехід ▸ Підключитися до сервера…»: the window; a connected share opens in the active pane.
+    func showServers() {
+        search.hide()
+        jump.hide()
+        palette.hide()
+        ServerWindow.show(onMounted: { [weak self] path in self?.openShare(path) }, onChange: { [weak self] in self?.refreshSidebars() })
+    }
+
+    func openShare(_ path: String) {
+        sidebar.reloadVolumes()
+        window.makeKeyAndOrderFront(nil)
+        active.go(URL(fileURLWithPath: path))
+        active.focusContent()
+        note("Підключено «\(URL(fileURLWithPath: path).lastPathComponent)»")
+        refreshSidebars()
+    }
+
+    func refreshSidebars() {
+        sidebar.refresh()
+        TabDrag.windows.forEach { $0.side.refresh() }
+    }
+
+    /// A click on a saved server in the sidebar: no window, straight to the mount.
+    func connectSaved(_ address: String) {
+        guard case .success(let t) = Servers.parse(address) else { return }
+        if let s = Servers.mounted(t.shown, in: sidebar.shares) { active.go(URL(fileURLWithPath: s.path)); return }
+        note("Підключаюся до \(t.shown)… Якщо сервер спитає пароль, macOS покаже своє вікно")
+        Servers.mount(t) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .mounted(let p): Servers.remember(t.shown); self.openShare(p)
+            case .handedOff: Servers.remember(t.shown)
+            case .cancelled: self.note("Не підключено")
+            case .failed(let why):
+                self.note(why)
+                let a = NSAlert()
+                a.messageText = "Не вдалося підключитися до \(t.shown)"
+                a.informativeText = why
+                a.addButton(withTitle: "Гаразд")
+                a.beginSheetModal(for: self.window)
+            }
+        }
+    }
+
+    /// Unmounts a share; panes that stood on it go home.
+    func disconnect(_ s: Share) {
+        let affected = allPanes.filter { $0.tab.url.path == s.path || $0.tab.url.path.hasPrefix(s.path + "/") }
+        if let why = Servers.unmount(s) { note(why); NSSound.beep(); return }
+        affected.forEach { $0.go(FileManager.default.homeDirectoryForCurrentUser) }
+        note("«\(s.name)» від'єднано\(affected.isEmpty ? "" : ". Панель на ній перейшла в Домівку")")
+        sidebar.reloadVolumes()
+        refreshSidebars()
+    }
+
+    /// Right click on a connected share in the sidebar.
+    func shareMenu(for s: Share) -> NSMenu {
+        let m = NSMenu()
+        let url = URL(fileURLWithPath: s.path)
+        m.addItem(ClosureItem(title: "Відкрити", key: "") { [weak self] in self?.active.go(url) })
+        m.addItem(ClosureItem(title: "Відкрити в новій вкладці", key: "") { [weak self] in self?.active.showInNewTab(url) })
+        if let remote = URL(string: s.remote), !s.remote.isEmpty {
+            let address = Servers.display(remote)
+            m.addItem(.separator())
+            let fav = Servers.isFavorite(address)
+            m.addItem(ClosureItem(title: fav ? "Прибрати з обраних серверів" : "Додати в обрані сервери", key: "") { [weak self] in
+                if fav { Servers.removeFavorite(address) } else { Servers.addFavorite(address) }
+                self?.refreshSidebars()
+            })
+            m.addItem(ClosureItem(title: "Скопіювати адресу сервера", key: "") {
+                NSPasteboard.general.clearContents(); NSPasteboard.general.setString(address, forType: .string)
+            })
+        }
+        m.addItem(.separator())
+        m.addItem(ClosureItem(title: "Від'єднати «\(s.name)»", key: "") { [weak self] in self?.disconnect(s) })
+        return m
+    }
+
+    /// Right click on a saved server that is not connected.
+    func serverMenu(for address: String) -> NSMenu {
+        let m = NSMenu()
+        m.addItem(ClosureItem(title: "Підключити", key: "") { [weak self] in self?.connectSaved(address) })
+        m.addItem(ClosureItem(title: "Скопіювати адресу сервера", key: "") {
+            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(address, forType: .string)
+        })
+        m.addItem(.separator())
+        m.addItem(ClosureItem(title: "Прибрати з обраних серверів", key: "") { [weak self] in
+            Servers.removeFavorite(address); self?.refreshSidebars()
+        })
+        return m
+    }
+
+    /// For the palette: «Від'єднати X» for every connected share, «Підключити X» for every saved one that is not.
+    func serverActions() -> [Archive.Action] {
+        let off = sidebar.shares.map { s in Archive.Action(id: "server.disconnect.\(s.path)", title: "Від'єднати \(s.name)", key: "") { [weak self] in self?.disconnect(s) } }
+        let on = Servers.state.favorites.filter { Servers.mounted($0, in: sidebar.shares) == nil }.map { a in
+            Archive.Action(id: "server.connect.\(Servers.key(a))", title: "Підключити \(Servers.title(a))", key: "") { [weak self] in self?.connectSaved(a) }
+        }
+        return on + off
+    }
+}
+
+// MARK: - selftest (T33): addresses, the list, the menu. Nothing is mounted and no network is touched.
+
+func t33Selftest(base: URL, check: (String, Bool, String) -> Void) {
+    func ok(_ name: String, _ pass: Bool, _ detail: String = "") { check(name, pass, detail) }
+    func target(_ s: String) -> ServerTarget? { if case .success(let t) = Servers.parse(s) { return t }; return nil }
+    func fail(_ s: String) -> ServerError? { if case .failure(let e) = Servers.parse(s) { return e }; return nil }
+
+    let a = target("192.168.1.10/Монтаж")
+    ok("сервер: адреса без схеми стає smb:// і кирилиця кодується", a?.url.scheme == "smb" && a?.url.host == "192.168.1.10"
+          && a?.url.absoluteString.contains("%D0%9C") == true && a?.shown == "smb://192.168.1.10/Монтаж", a?.url.absoluteString ?? "—")
+    let win = target("\\\\nas\\Фото\\2026")
+    ok("сервер: адреса Windows \\\\nas\\тека", win?.shown == "smb://nas/Фото/2026", win?.shown ?? "—")
+    let cred = target("smb://anna:секрет@nas.local/Фото/")
+    ok("сервер: пароль з адреси іде окремо й не потрапляє в збережений рядок", cred?.user == "anna" && cred?.password == "секрет"
+          && cred?.shown == "smb://anna@nas.local/Фото" && cred?.url.absoluteString.contains("секрет") == false, cred?.shown ?? "—")
+    let enc = target("smb://nas/%D0%9C")
+    ok("сервер: уже закодована адреса не кодується вдруге", enc?.url.absoluteString == "smb://nas/%D0%9C", enc?.url.absoluteString ?? "—")
+    ok("сервер: порожньо, ftp, sftp, без хоста — зрозумілі відмови", fail("  ") == .empty && fail("ftp://x/y") == .scheme("ftp")
+          && fail("sftp://x")?.text.contains("SFTP") == true && fail("smb:///тека") == .host,
+          [fail("  "), fail("ftp://x/y"), fail("smb:///тека")].map { $0.map { "\($0)" } ?? "—" }.joined(separator: ", "))
+    ok("сервер: порт і http(s) WebDAV проходять", target("https://dav.example.com:8443/remote.php/dav")?.url.port == 8443
+          && target("NFS://10.0.0.5/export")?.url.scheme == "nfs" && target("vnc://mac.local")?.url.scheme == "vnc")
+    ok("сервер: два записи однієї теки мають один ключ", Servers.key("smb://anna@NAS.local/Фото") == Servers.key("smb://nas.local/%D0%A4%D0%BE%D1%82%D0%BE/")
+          && Servers.key("smb://nas/a") != Servers.key("smb://nas/b"))
+    ok("сервер: назва для бічного меню", Servers.title("smb://nas.local/Монтаж") == "Монтаж · nas.local" && Servers.title("smb://nas") == "nas")
+
+    // The list: favourites first, recents without duplicates and capped, all of it survives a restart.
+    let fm = FileManager.default
+    let oldFile = Servers.file
+    Servers.file = base.appendingPathComponent("T33/servers.json")
+    defer { Servers.file = oldFile; Servers.load() }
+    Servers.load()
+    Servers.save { $0 = Servers.State() }
+    Servers.addFavorite("smb://nas.local/Монтаж")
+    Servers.addFavorite("smb://NAS.local/монтаж")
+    for i in 1...12 { Servers.remember("smb://nas.local/Тека\(i)") }
+    Servers.remember("smb://nas.local/Монтаж")
+    Servers.remember("smb://nas.local/Тека5")
+    let rows = Servers.rows
+    ok("сервер: обрані першими, повтор і ліміт недавніх", Servers.state.favorites.count == 1 && Servers.state.recent.count == Servers.recentLimit
+          && rows.first?.favorite == true && rows.first?.address == "smb://nas.local/Монтаж"
+          && rows.filter { $0.address.hasSuffix("/Монтаж") }.count == 1 && Servers.state.recent.first == "smb://nas.local/Тека5",
+          "обраних \(Servers.state.favorites.count), недавніх \(Servers.state.recent.count)")
+    let saved = Servers.state
+    Servers.save { $0 = Servers.State() }
+    Servers.load()
+    ok("сервер: список живе в файлі", Servers.state == Servers.State() && fm.fileExists(atPath: Servers.file.path))
+    Servers.save { $0 = saved }
+    Servers.load()
+    ok("сервер: список читається після перезапуску", Servers.state == saved)
+    Servers.removeFavorite("smb://nas.local/Монтаж")
+    Servers.removeRecent("smb://nas.local/Тека5")
+    ok("сервер: прибирання з обраних і недавніх", Servers.state.favorites.isEmpty && !Servers.state.recent.contains("smb://nas.local/Тека5"))
+
+    // Which mounted share is which address; busy shares explain themselves.
+    let shares = [Share(name: "Монтаж", path: "/Volumes/Монтаж", remote: "smb://anna@nas.local/%D0%9C%D0%BE%D0%BD%D1%82%D0%B0%D0%B6", fs: "SMB"),
+                  Share(name: "Фото", path: "/Volumes/Фото", remote: "smb://nas.local/Фото", fs: "SMB")]
+    ok("сервер: яка підключена тека — яка адреса", Servers.mounted("smb://NAS.local/Монтаж", in: shares)?.name == "Монтаж"
+          && Servers.mounted("smb://nas.local/Звіти", in: shares) == nil
+          && Servers.share(containing: "/Volumes/Фото/2026/кліп.mov", in: shares)?.name == "Фото"
+          && Servers.share(containing: "/Volumes/ФотоАрхів", in: shares) == nil)
+    ok("сервер: відмови словами (пароль, нема теки, мережа)", Servers.explain(80, address: "smb://x/y").contains("пароль")
+          && Servers.explain(2, address: "smb://x/y").contains("нема такої")
+          && Servers.explain(65, address: "smb://x/y").contains("не відповідає") && Servers.explain(999, address: "smb://x/y").contains("999"))
+    let ghost = Share(name: "Привид", path: base.appendingPathComponent("T33/нема").path, remote: "", fs: "")
+    ok("сервер: від'єднати те, чого нема, — повідомлення, не збій", Servers.unmount(ghost)?.contains("Привид") == true)
+
+    // The menu and the palette know the action.
+    let ids = Actions.ids(Actions.buildMenu(Actions.all(nil)))
+    let act = Actions.all(nil).first { $0.id == "server.connect" }
+    ok("сервер: пункт у меню «Перехід» із ⌥⌘K", ids.contains("server.connect") && act?.menu == "Перехід" && act?.keyLabel == "⌥⌘K", act?.keyLabel ?? "—")
+}
+
+// MARK: - live check and snapshots (T33)
+
+/// `Rustlift --server-mount-check <адреса>`: a real mount through the same code the window uses, a look inside,
+/// the list of connected folders, and the unmount. The address must be a server that needs no password (a test one).
+func serverMountCheck(_ address: String) -> Int32 {
+    _ = NSApplication.shared
+    guard case .success(let t) = Servers.parse(address) else { print("FAIL адресу не розібрано"); return 1 }
+    var outcome: MountOutcome?
+    let ui = !CommandLine.arguments.contains("--no-ui")
+    let guest = CommandLine.arguments.contains("--guest")
+    Servers.mount(t, allowUI: ui, guest: guest) { outcome = $0 }
+    let deadline = Date().addingTimeInterval(45)
+    while outcome == nil && Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1)) }
+    guard case .mounted(let path)? = outcome else { print("FAIL підключення: \(outcome.map { "\($0)" } ?? "не дочекався відповіді")"); return 1 }
+    var failed = 0
+    func say(_ ok: Bool, _ text: String) { print("\(ok ? "OK  " : "FAIL") \(text)"); if !ok { failed += 1 } }
+    say(true, "підключено: \(path)")
+    // The system lists a fresh mount a moment after it reports it (the app hears the mount notice and redraws then).
+    var list = Servers.shares()
+    let listDeadline = Date().addingTimeInterval(5)
+    while !list.contains(where: { $0.path == path }) && Date() < listDeadline {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+        list = Servers.shares()
+    }
+    let share = list.first { $0.path == path }
+    say(share != nil, "у списку підключених: \(share.map { "\($0.name) · \($0.remote)" } ?? "нема; є: \(list.map(\.path)), шукали \(path.debugDescription)")")
+    say(share.flatMap { Servers.mounted(t.shown, in: [$0]) } != nil, "адреса \(t.shown) впізнана як ця тека")
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+    say(!names.isEmpty, "вміст читається: \(names.sorted().joined(separator: ", "))")
+    // A second connect to the same address must not break: either the same folder or «вже підключена».
+    var again: MountOutcome?
+    Servers.mount(t, allowUI: ui, guest: guest) { again = $0 }
+    let d2 = Date().addingTimeInterval(30)
+    while again == nil && Date() < d2 { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1)) }
+    if case .mounted(let p2)? = again { say(p2 == path, "повторне підключення веде в ту саму теку") } else { say(false, "повторне підключення: \(again.map { "\($0)" } ?? "тиша")") }
+    if let share {
+        let why = Servers.unmount(share)
+        say(why == nil, "від'єднано\(why.map { ": \($0)" } ?? "")")
+        say(!Servers.shares().contains { $0.path == path }, "після від'єднання зі списку зникла")
+    }
+    print(failed == 0 ? "server-mount-check: усе гаразд" : "server-mount-check: помилок \(failed)")
+    return failed == 0 ? 0 : 1
+}
+
+/// `Rustlift --snapshot-t33 <префікс>`: the window and the sidebar section as pictures, with made-up servers.
+func t33Snapshot(prefix: String) {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.appendingPathComponent("rustlift-t33snap-\(getpid())")
+    defer { try? fm.removeItem(at: base) }
+    try? fm.createDirectory(at: base, withIntermediateDirectories: true)
+    _ = NSApplication.shared
+    Prefs.load(base.appendingPathComponent("settings.json").path)
+    NSApp.appearance = NSAppearance(named: .darkAqua)
+    T.reload()
+    Servers.file = base.appendingPathComponent("servers.json")
+    Servers.load()
+    Servers.save { $0 = Servers.State(favorites: ["smb://nas.local/Монтаж", "smb://192.168.1.10/Архів", "https://cloud.example.com/remote.php/dav/files/anna"],
+                                      recent: ["smb://studio.local/Рендери", "nfs://10.0.0.5/export/media"]) }
+    func png(_ v: NSView, _ out: String) {
+        v.layoutSubtreeIfNeeded(); v.displayIfNeeded()
+        guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+    }
+    let w = ServerWindow()
+    w.window.appearance = NSAppearance(named: .darkAqua)
+    w.reload()
+    w.field.stringValue = "smb://nas.local/Монтаж"
+    w.window.contentView?.layoutSubtreeIfNeeded()
+    if let v = w.window.contentView { png(v, "\(prefix)-window.png") }
+    w.field.stringValue = "ftp://nas.local/Монтаж"
+    w.connect()
+    if let v = w.window.contentView { png(v, "\(prefix)-error.png") }
+
+    let side = Sidebar(frame: NSRect(x: 0, y: 0, width: 250, height: 760))
+    side.showShares([Share(name: "Монтаж", path: "/Volumes/Монтаж", remote: "smb://nas.local/%D0%9C%D0%BE%D0%BD%D1%82%D0%B0%D0%B6", fs: "SMB"),
+                     Share(name: "studio", path: "/Volumes/studio", remote: "smb://studio.local/studio", fs: "SMB")])
+    let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 250, height: 760), styleMask: [.borderless], backing: .buffered, defer: false)
+    host.appearance = NSAppearance(named: .darkAqua)
+    host.contentView = side
+    png(side, "\(prefix)-sidebar.png")
+}

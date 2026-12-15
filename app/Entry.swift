@@ -115,6 +115,7 @@ func selftest() -> Int32 {
     t29Selftest(base: base, check: check)
     gatherSelftest(base: base, check: check)
     fileListSelftest(base: base, check: check)
+    t33Selftest(base: base, check: check)
     try? fm.removeItem(at: base)
     print(failed == 0 ? "selftest: усе гаразд" : "selftest: помилок \(failed)")
     return failed == 0 ? 0 : 1
@@ -209,6 +210,13 @@ enum Main {
         }
         if let i = CommandLine.arguments.firstIndex(of: "--snapshot-hold"), CommandLine.arguments.count > i + 1 {
             holdSnapshot(prefix: CommandLine.arguments[i + 1])
+            exit(0)
+        }
+        if let i = CommandLine.arguments.firstIndex(of: "--server-mount-check"), CommandLine.arguments.count > i + 1 {  // T33
+            exit(serverMountCheck(CommandLine.arguments[i + 1]))
+        }
+        if let i = CommandLine.arguments.firstIndex(of: "--snapshot-t33"), CommandLine.arguments.count > i + 1 {
+            t33Snapshot(prefix: CommandLine.arguments[i + 1])
             exit(0)
         }
         if let i = CommandLine.arguments.firstIndex(of: "--icon"), CommandLine.arguments.count > i + 1 {

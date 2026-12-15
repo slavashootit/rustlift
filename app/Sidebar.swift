@@ -30,6 +30,14 @@ final class Sidebar: NSView {
     var current: URL? { didSet { rebuild() } }
     private let stack = NSStackView()
     private(set) var volumes: [Volume] = []
+    /// Network folders that are mounted now (T33). Not disks of the catalog: never indexed, never put «у шухляду».
+    private(set) var shares: [Share] = []
+    /// «＋» in the «Диски» header: the «Підключитися до сервера» window.
+    var onConnect: (() -> Void)?
+    /// A saved server that is not connected, clicked.
+    var onServer: ((String) -> Void)?
+    var shareMenu: ((Share) -> NSMenu?)?
+    var serverMenu: ((String) -> NSMenu?)?
     var onVolumesChanged: (([Volume]) -> Void)?
     var indexStatus: [String: IndexStatus] = [:] { didSet { rebuild() } }
     /// What each row is, for drag and drop inside the sidebar: (row, section, index in its list or nil for a header).
@@ -78,6 +86,7 @@ final class Sidebar: NSView {
         for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
             nc.addObserver(self, selector: #selector(reloadVolumes), name: n, object: nil)
         }
+        Servers.load()
         reloadVolumes()
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -96,6 +105,7 @@ final class Sidebar: NSView {
             // Disk images attached from a temporary folder (test disks of the validators, installers being unpacked)
             // are not the user's disks: never listed, never remembered «у шухляді».
             if throwaway.contains(u.standardizedFileURL.path) { continue }
+            // A network folder is not a disk of the catalog: it gets its own rows under the disks (T33, `Servers.shares`).
             if u.path.hasPrefix("/System/Volumes") || !(v.volumeIsLocal ?? true) { continue }
             // exFAT and other non-APFS disks report 0 for "important usage"; fall back to plain free space.
             let important = UInt64(max(v.volumeAvailableCapacityForImportantUsage ?? 0, 0))
@@ -108,6 +118,7 @@ final class Sidebar: NSView {
                                   online: true, last_seen: 0, image: images.all.contains(u.standardizedFileURL.path)))
         }
         volumes = Core.mergeVolumes(mounted)
+        shares = Servers.shares()
         Trash.refresh()
         rebuild()
         onVolumesChanged?(volumes)
@@ -146,14 +157,18 @@ final class Sidebar: NSView {
             case "shelf": shelfSection()
             case "trash": trashSection()
             case "disks":
-                header("Диски", section: "disks")
+                header("Диски", section: "disks", plus: ("Підключитися до сервера… (⌥⌘K)", { [weak self] in self?.onConnect?() }))
                 for v in volumes { cassette(v) }
+                serverRows()
             default: break
             }
         }
     }
 
     func refresh() { rebuild() }
+
+    /// Snapshots (T33): draw the section with these network folders instead of the real ones.
+    func showShares(_ list: [Share]) { shares = list; rebuild() }
 
     /// Sections drawn as plain rows, without a header to fold or hide (the user, 2026-12-07).
     static let plain: Set<String> = ["trash", "smart"]
@@ -286,6 +301,22 @@ final class Sidebar: NSView {
             item(icon: "line.3.horizontal.decrease.circle", title: s.name, right: n, selected: false,
                  tip: "Запит: \(s.query)\(s.plan != nil ? " (план від Claude)" : "")\nПеретягни — змінити порядок. Правий клік — змінити, прибрати з меню",
                  click: { [weak pc] in pc?.openSmart(s) }, menu: { [weak pc] in pc?.smartMenu(for: s) }, slot: ("smart", i))
+        }
+    }
+
+    /// T33: connected network folders, then saved servers that are not connected (dimmed, one click to connect).
+    private func serverRows() {
+        for s in shares {
+            let url = URL(fileURLWithPath: s.path)
+            let address = URL(string: s.remote).map { Servers.display($0) } ?? ""
+            item(icon: "externaldrive.connected.to.line.below", title: s.name, right: "", selected: isCurrent(url),
+                 tip: "\(address.isEmpty ? s.path : address)\n\(s.path)\(s.fs.isEmpty ? "" : "\n" + s.fs)\nПравий клік — від'єднати, додати в обрані",
+                 click: { [weak self] in self?.onOpen?(url) }, menu: { [weak self] in self?.shareMenu?(s) })
+        }
+        for address in Servers.state.favorites where Servers.mounted(address, in: shares) == nil {
+            item(icon: "server.rack", title: Servers.title(address), right: "", selected: false,
+                 tip: "\(address)\nНе підключено. Клік — підключити. Правий клік — прибрати з обраних",
+                 click: { [weak self] in self?.onServer?(address) }, menu: { [weak self] in self?.serverMenu?(address) }, dim: true)
         }
     }
 

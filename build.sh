@@ -16,7 +16,7 @@ echo "→ вікно Swift"
 swiftc -O -parse-as-library -swift-version 5 \
   -import-objc-header core/include/rlcore.h \
   -o $B/Rustlift app/*.swift core/target/release/librlcore.a \
-  -framework AppKit -framework Quartz -framework QuickLookThumbnailing -framework AVFoundation -framework CoreMedia -framework Carbon -lsqlite3 2>&1 | grep -v -E "warning:|^\s*\||^\s*$|note:" || true
+  -framework AppKit -framework Quartz -framework QuickLookThumbnailing -framework AVFoundation -framework CoreMedia -framework Carbon -framework NetFS -lsqlite3 2>&1 | grep -v -E "warning:|^\s*\||^\s*$|note:" || true
 [[ -x $B/Rustlift ]]
 
 echo "→ значок"
@@ -55,6 +55,7 @@ cat > "$APP/Contents/Info.plist" <<'PL'
   <key>CFBundleVersion</key><string>1.0.1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Rustlift підключає мережеві теки й сервери (SMB, NFS, WebDAV) з вашої локальної мережі.</string>
   <key>NSAppleEventsUsageDescription</key><string>«Показати у Finder» з Rustlift просить Finder показати файл.</string>
   <key>CFBundleDocumentTypes</key><array><dict>
     <key>CFBundleTypeName</key><string>Тека</string>

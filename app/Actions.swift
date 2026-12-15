@@ -171,6 +171,9 @@ enum Actions {
             Act(id: "go.home", title: "Домівка", menu: "Перехід", sc: ("h", [.command, .shift]), icon: "house", run: { a?.active.go(home) }),
             Act(id: "go.downloads", title: "Завантаження", menu: "Перехід", sc: ("l", [.command, .option]), run: { a?.active.go(home.appendingPathComponent("Downloads")) }),
             Act(id: "go.desktop", title: "Робочий стіл", menu: "Перехід", sc: ("d", [.command, .shift]), run: { a?.active.go(home.appendingPathComponent("Desktop")) }),
+            Act.sep("Перехід"),
+            // ⌘K is the palette here, so Finder's «Connect to Server» sits on ⌥⌘K.
+            Act(id: "server.connect", title: "Підключитися до сервера…", menu: "Перехід", sc: ("k", [.command, .option]), run: { a?.showServers() }),
 
             // Palette only.
             Act(id: "send.telegram", title: "Відправити в Telegram", menu: "", run: { if let p = a?.active { Send.telegram(p.selectedEntries().map(\.url)) } }),

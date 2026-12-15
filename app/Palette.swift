@@ -32,6 +32,8 @@ struct PaletteContext {
     var selection: [URL]
     var volumes: [Volume] = []
     var disks: [Archive.Action] = []
+    /// T33: «Підключити X» for saved servers, «Від'єднати X» for connected ones.
+    var servers: [Archive.Action] = []
     var projects: [Project] = []
     /// Starts a conversion (the app's job tracking; selftest — the core directly).
     var convert: ([URL], ConvOpts) -> Void = { _, _ in }
@@ -54,7 +56,7 @@ enum Palette {
         case "convert": return "Перетворити"
         case "archive": return "Архіви"
         case "tool", "changes", "search", "find": return id == "tool.space" ? "Диски" : "Знайти тут"
-        case "disk", "index": return "Диски"
+        case "disk", "index", "server": return "Диски"
         case "project": return "Проєкти"
         case "shelf": return id == "shelf.toggle" ? "Вигляд" : "Файли"
         case "view", "app", "feature", "look", "palette": return "Вигляд"
@@ -79,6 +81,7 @@ enum Palette {
         case "view.panes": return ["one pane", "two panes", "split"]
         case "tool.space": return ["disk space", "storage"]
         case "index.refresh": return ["reindex", "rescan"]
+        case "server.connect": return ["connect to server", "smb", "nas", "webdav", "network", "сервер", "мережа", "мережевий диск", "підключити", "підключитися"]
         case "search.focus": return ["search", "find"]
         default: return []
         }
@@ -178,6 +181,7 @@ enum Palette {
         }
         // Disks: eject each, read the active pane's disk again.
         for d in c.disks where Prefs.on(.eject) { add(PaletteAction(id: d.id, title: d.title, group: "Диски", key: d.key, words: ["eject"], run: d.run)) }
+        for s in c.servers { add(PaletteAction(id: s.id, title: s.title, group: "Диски", words: ["server", "smb", "nas", "network", "сервер", "мережа", "disconnect", "від'єднати"], run: s.run)) }
         if let pane {
             let here = pane.tab.url.standardizedFileURL.path
             if let v = c.volumes.filter({ $0.online && (here == $0.path || here.hasPrefix($0.path == "/" ? "/" : $0.path + "/")) }).max(by: { $0.path.count < $1.path.count }) {

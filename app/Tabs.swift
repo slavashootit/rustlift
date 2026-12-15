@@ -133,6 +133,10 @@ final class TornWindow: NSWindow, NSWindowDelegate {
             side.indexStatus = app.sidebar.indexStatus
             side.cassetteMenu = app.sidebar.cassetteMenu
             side.onSpace = app.sidebar.onSpace
+            side.onConnect = app.sidebar.onConnect
+            side.onServer = app.sidebar.onServer
+            side.shareMenu = app.sidebar.shareMenu
+            side.serverMenu = app.sidebar.serverMenu
             side.onTool = app.sidebar.onTool
             side.onDrop = { [weak app] urls, dir, move in app?.transfer(urls, to: dir, kind: move ? .move : .copy) }
             side.onEject = { [weak app, weak side] url in
