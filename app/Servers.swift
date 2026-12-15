@@ -503,11 +503,45 @@ enum Servers {
 
     static func cancel(_ r: Request?) { if let r { NetFSMountURLCancel(r) } }
 
+    enum UnmountResult: Equatable {
+        case done
+        /// Somebody has files open on it (the names of the programs, when they could be found).
+        case busy([String])
+        case failed(String)
+    }
+
+    /// Who has files open on this folder's file system (one quick look, no walk through the tree).
+    static func holders(of path: String) -> [String] {
+        let out = FTPBridge.run("/usr/sbin/lsof", ["-w", "-F", "c", "--", path], timeout: 6).out
+        var names: [String] = []
+        for line in out.split(separator: "\n") where line.hasPrefix("c") {
+            let n = String(line.dropFirst())
+            if !n.isEmpty, !names.contains(n) { names.append(n) }
+        }
+        return names
+    }
+
+    /// One try, safe off the main thread. After `.done` call `afterUnmount` on the main thread.
+    static func tryUnmount(_ s: Share, force: Bool) -> UnmountResult {
+        if let e = FTPBridge.entry(for: s.path) { return FTPBridge.tryUnmount(e, force: force) }
+        if force {
+            let r = FTPBridge.run("/sbin/umount", ["-f", s.path], timeout: 20)
+            return r.status == 0 || !mountTable().contains { $0.on == s.path } ? .done : .failed(r.out.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        do { try NSWorkspace.shared.unmountAndEjectDevice(at: URL(fileURLWithPath: s.path)); return .done } catch {
+            return .busy(holders(of: s.path))
+        }
+    }
+
+    /// Main thread, after a successful unmount: the bridge of an FTP/SFTP folder is stopped and tidied.
+    static func afterUnmount(_ s: Share) { if let e = FTPBridge.entry(for: s.path) { FTPBridge.finishUnmount(e) } }
+
     /// Unmount a share; busy ones answer with a reason in words.
     static func unmount(_ s: Share) -> String? {
-        if let e = FTPBridge.entry(for: s.path) { return FTPBridge.unmount(e) }
-        do { try NSWorkspace.shared.unmountAndEjectDevice(at: URL(fileURLWithPath: s.path)); return nil } catch {
-            return "«\(s.name)» зайнята: закрий файли з неї й спробуй ще раз"
+        switch tryUnmount(s, force: false) {
+        case .done: afterUnmount(s); return nil
+        case .busy: return "«\(s.name)» зайнята: закрий файли з неї й спробуй ще раз"
+        case .failed(let why): return why
         }
     }
 }
@@ -848,13 +882,40 @@ extension AppDelegate {
     }
 
     /// Unmounts a share; panes that stood on it go home.
-    func disconnect(_ s: Share) {
+    /// Like Finder's eject: panes that stand on the folder leave it first (they hold it open), a busy folder is tried again for a few
+    /// seconds, and if it stays busy the person is told who holds it and may disconnect it by force.
+    func disconnect(_ s: Share, force: Bool = false) {
         let affected = allPanes.filter { $0.tab.url.path == s.path || $0.tab.url.path.hasPrefix(s.path + "/") }
-        if let why = Servers.unmount(s) { note(why); NSSound.beep(); return }
         affected.forEach { $0.go(FileManager.default.homeDirectoryForCurrentUser) }
-        note("«\(s.name)» від'єднано\(affected.isEmpty ? "" : ". Панель на ній перейшла в Домівку")")
-        sidebar.reloadVolumes()
-        refreshSidebars()
+        note("Від'єдную «\(s.name)»…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var result = Servers.tryUnmount(s, force: force)
+            var tries = 0
+            while !force, case .busy = result, tries < 5 { usleep(800_000); tries += 1; result = Servers.tryUnmount(s, force: false) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .done:
+                    Servers.afterUnmount(s)
+                    self.note("«\(s.name)» від'єднано\(affected.isEmpty ? "" : ". Панель на ній перейшла в Домівку")")
+                case .busy(let who):
+                    NSSound.beep()
+                    self.note("«\(s.name)» зайнята")
+                    let a = NSAlert()
+                    a.alertStyle = .warning
+                    a.messageText = "«\(s.name)» зайнята"
+                    let by = who.isEmpty ? "Хтось тримає на ній відкриті файли." : "Її тримають: \(who.joined(separator: ", "))."
+                    a.informativeText = "\(by) Закрий їх і спробуй ще раз або від'єднай примусово: файли, що ще не дійшли до сервера, можуть загубитися."
+                    a.addButton(withTitle: "Скасувати")
+                    a.addButton(withTitle: "Від'єднати примусово")
+                    a.beginSheetModal(for: self.window) { r in if r == .alertSecondButtonReturn { self.disconnect(s, force: true) } }
+                case .failed(let why):
+                    self.note(why)
+                }
+                self.sidebar.reloadVolumes()
+                self.refreshSidebars()
+            }
+        }
     }
 
     /// Right click on a connected share in the sidebar.
@@ -995,6 +1056,11 @@ func t33Selftest(base: URL, check: (String, Bool, String) -> Void) {
     ok("сервер: відмови словами (пароль, нема теки, мережа)", Servers.explain(80, address: "smb://x/y").contains("пароль")
           && Servers.explain(2, address: "smb://x/y").contains("нема такої")
           && Servers.explain(65, address: "smb://x/y").contains("не відповідає") && Servers.explain(999, address: "smb://x/y").contains("999"))
+    let held = base.appendingPathComponent("T33/held.txt")
+    FileManager.default.createFile(atPath: held.path, contents: Data("x".utf8))
+    let handle = FileHandle(forReadingAtPath: held.path)
+    ok("сервер: хто тримає файли — видно за іменем програми", Servers.holders(of: held.path).contains("Rustlift"), "\(Servers.holders(of: held.path))")
+    try? handle?.close()
     let ghost = Share(name: "Привид", path: base.appendingPathComponent("T33/нема").path, remote: "", fs: "")
     ok("сервер: від'єднати те, чого нема, — повідомлення, не збій", Servers.unmount(ghost)?.contains("Привид") == true)
 
@@ -1068,6 +1134,12 @@ func serverMountCheck(_ address: String) -> Int32 {
     while again == nil && Date() < d2 { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1)) }
     if case .mounted(let p2)? = again { say(p2 == path, "повторне підключення веде в ту саму теку") } else { say(false, "повторне підключення: \(again.map { "\($0)" } ?? "тиша")") }
     if let share {
+        // A busy folder is not unmounted, and the answer names who holds it: stand in it, try, step out.
+        FileManager.default.changeCurrentDirectoryPath(share.path)
+        let busy = Servers.tryUnmount(share, force: false)
+        FileManager.default.changeCurrentDirectoryPath("/")
+        if case .busy(let who) = busy { say(who.contains("Rustlift"), "зайняту теку не від'єднує й називає, хто її тримає: \(who.joined(separator: ", "))") }
+        else { say(false, "зайняту теку не мало бути видно від'єднаною: \(busy)") }
         let bridged = FTPBridge.entry(for: share.path)
         let why = Servers.unmount(share)
         if let bridged {

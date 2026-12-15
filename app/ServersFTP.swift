@@ -303,13 +303,21 @@ enum FTPBridge {
 
     /// Unmounts one connection and stops its rclone. Busy ones answer with a reason in words.
     static func unmount(_ e: Entry, force: Bool = false) -> String? {
-        let r = run("/sbin/umount", force ? ["-f", e.path] : [e.path], timeout: 20)
-        if r.status != 0, isMounted(e.path) {
-            return "«\(Servers.title(e.address))» зайнята: закрий файли з неї й спробуй ще раз"
+        switch tryUnmount(e, force: force) {
+        case .done: stop(e); return nil
+        case .busy: return "«\(Servers.title(e.address))» зайнята: закрий файли з неї й спробуй ще раз"
+        case .failed(let why): return why
         }
-        stop(e)
-        return nil
     }
+
+    /// One attempt, safe off the main thread: it changes no state (call `finishUnmount` on the main thread after `.done`).
+    static func tryUnmount(_ e: Entry, force: Bool) -> Servers.UnmountResult {
+        let r = run("/sbin/umount", force ? ["-f", e.path] : [e.path], timeout: 20)
+        guard r.status != 0, isMounted(e.path) else { return .done }
+        return force ? .failed("Не вдалося від'єднати навіть примусово: \(r.out.trimmingCharacters(in: .whitespacesAndNewlines))") : .busy(Servers.holders(of: e.path))
+    }
+
+    static func finishUnmount(_ e: Entry) { stop(e) }
 
     private static func stop(_ e: Entry) {
         if alive(e.pid) {
