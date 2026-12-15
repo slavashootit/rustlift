@@ -1,6 +1,7 @@
 // «Підключитися до сервера» (T33), як у Finder: адреса → macOS сама питає логін і пароль (Звʼязка ключів) і монтує теку
 // в /Volumes. Rustlift паролів не бачить і не зберігає: у списку лише адреси без пароля.
 import AppKit
+import Network
 import NetFS
 
 /// What the person typed, made into something the system can mount.
@@ -240,14 +241,98 @@ enum Servers {
 
     typealias Request = UnsafeMutableRawPointer
 
-    /// Starts the mount; macOS shows its own sign-in window when the server wants one. `done` runs on the main thread.
+    /// One attempt to connect: first a quick look whether anything answers at the address, then the system mount.
+    final class MountTask {
+        fileprivate var request: Request?
+        fileprivate var probe: NWConnection?
+        fileprivate var timer: DispatchWorkItem?
+        fileprivate(set) var stopped = false
+        func cancel() {
+            stopped = true
+            timer?.cancel(); timer = nil
+            probe?.cancel(); probe = nil
+            Servers.cancel(request); request = nil
+        }
+    }
+
+    /// The port a scheme talks on when the address names none (nfs and vnc are not looked at: they use other ways).
+    static func defaultPort(_ url: URL) -> UInt16? {
+        if let p = url.port { return UInt16(exactly: p) }
+        switch url.scheme {
+        case "smb": return 445
+        case "afp": return 548
+        case "http": return 80
+        case "https": return 443
+        default: return nil
+        }
+    }
+
+    /// Does anything answer at host:port? `nil` = yes (or we cannot tell: then the system gets its turn), else the reason in words.
+    static func probe(host: String, port: UInt16, timeout: TimeInterval, task: MountTask, done: @escaping (String?) -> Void) {
+        guard let p = NWEndpoint.Port(rawValue: port) else { done(nil); return }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: p, using: .tcp)
+        task.probe = conn
+        var finished = false
+        func finish(_ why: String?) {
+            guard !finished, !task.stopped else { return }
+            finished = true
+            conn.cancel(); task.probe = nil
+            task.timer?.cancel(); task.timer = nil
+            done(why)
+        }
+        func explain(_ e: NWError) -> String? {
+            switch e {
+            case .posix(let c) where c == .ECONNREFUSED:
+                return "Сервер «\(host)» на порту \(port) відмовляє у з'єднанні: там нічого не слухає. Перевір порт в адресі (наприклад \(host):5006) і протокол: smb, https, afp…"
+            case .posix(let c) where c == .EHOSTUNREACH || c == .ENETUNREACH || c == .ENETDOWN || c == .EHOSTDOWN:
+                return "До «\(host)» немає дороги: Мак не бачить цієї мережі. Підключись до потрібної Wi-Fi або увімкни VPN і спробуй ще раз"
+            case .dns(let code) where code == -65570:
+                return "macOS не дозволила Rustlift доступ до локальної мережі. Дозволь: Системні параметри ▸ Конфіденційність і безпека ▸ Локальна мережа ▸ Rustlift"
+            case .dns:
+                return "Не знайшов сервер «\(host)»: перевір, чи адреса без помилок і чи є інтернет"
+            default:
+                return nil
+            }
+        }
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready: finish(nil)
+            case .failed(let e): finish(explain(e))
+            case .waiting(let e): if let why = explain(e) { finish(why) }
+            default: break
+            }
+        }
+        let item = DispatchWorkItem {
+            finish("Сервер «\(host)» не відповідає на порту \(port) уже \(Int(timeout)) с. Схоже, він доступний лише з потрібної мережі (офіс, VPN) або працює на іншому порту: його можна дописати до адреси, наприклад \(host):5006. Адресу й порт підкаже той, хто налаштовував сервер")
+        }
+        task.timer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: item)
+        conn.start(queue: .main)
+    }
+
+    /// Starts the connection; macOS shows its own sign-in window when the server wants one. `done` runs on the main thread.
     @discardableResult
-    static func mount(_ t: ServerTarget, allowUI: Bool = true, guest: Bool = false, done: @escaping (MountOutcome) -> Void) -> Request? {
+    static func mount(_ t: ServerTarget, allowUI: Bool = true, guest: Bool = false, look: Bool = true,
+                      done: @escaping (MountOutcome) -> Void) -> MountTask {
+        let task = MountTask()
         if t.url.scheme == "vnc" {
             // Screen sharing is not a disk: hand it to the system.
             done(NSWorkspace.shared.open(t.url) ? .handedOff : .failed("Не вдалося відкрити «Спільний екран»"))
-            return nil
+            return task
         }
+        func go() {
+            guard !task.stopped else { return }
+            task.request = netfsMount(t, allowUI: allowUI, guest: guest, done: done)
+        }
+        if look, let host = t.url.host, let port = defaultPort(t.url) {
+            probe(host: host, port: port, timeout: 6, task: task) { why in
+                if let why { done(.failed(why)) } else { go() }
+            }
+        } else { go() }
+        return task
+    }
+
+    private static func netfsMount(_ t: ServerTarget, allowUI: Bool, guest: Bool, done: @escaping (MountOutcome) -> Void) -> Request? {
         let open = NSMutableDictionary()
         // Tests pass `allowUI: false`: no system window, so nothing waits for a click.
         open["UIOption"] = allowUI ? "AllowUI" : "NoUI"
@@ -296,7 +381,8 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let add = NSButton()
     private let remove = NSButton()
     private var rows: [(address: String, favorite: Bool)] = []
-    private var request: Servers.Request?
+    private var task: Servers.MountTask?
+    private var slowHint: DispatchWorkItem?
     private var busy = false
     private var hasError = false
     /// Each attempt has a number; a late answer of an attempt that was stopped is ignored.
@@ -359,8 +445,11 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         }
         small(add, "plus", "Додати адресу з поля в обрані", #selector(addFavorite))
         small(remove, "minus", "Прибрати виділений рядок зі списку", #selector(removeRow))
-        status.lineBreakMode = .byTruncatingTail
-        status.maximumNumberOfLines = 2
+        // The reason a connection failed can take three lines: it wraps instead of being cut.
+        status.cell?.wraps = true
+        status.lineBreakMode = .byWordWrapping
+        status.maximumNumberOfLines = 4
+        status.preferredMaxLayoutWidth = 440
         // A long line must never widen the window.
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         spinner.style = .spinning; spinner.controlSize = .small; spinner.isDisplayedWhenStopped = false
@@ -435,12 +524,22 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         setStatus("Підключаюся до \(t.shown)… Якщо сервер спитає пароль, macOS покаже своє вікно", error: false)
         cancel.title = "Зупинити"
         refreshButtons()
-        request = Servers.mount(t) { [weak self] outcome in
+        slowHint?.cancel()
+        let hint = DispatchWorkItem { [weak self] in
+            guard let self, self.busy, mine == self.attempt else { return }
+            self.setStatus("Відповіді довго нема. Якщо macOS показала своє вікно (пароль, помилка), відповідь там. Інакше натисни «Зупинити»", error: false)
+        }
+        slowHint = hint
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: hint)
+        task = Servers.mount(t) { [weak self] outcome in
             guard let self, mine == self.attempt else { return }
+            self.slowHint?.cancel()
             self.busy = false
-            self.request = nil
+            self.task = nil
             self.spinner.stopAnimation(nil)
             self.cancel.title = "Скасувати"
+            // The list first, the message after it: `reload` writes the idle hint into the same line.
+            self.reload()
             switch outcome {
             case .mounted(let path):
                 Servers.remember(t.shown)
@@ -455,7 +554,6 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             case .failed(let why):
                 self.setStatus(why, error: true)
             }
-            self.reload()
         }
     }
 
@@ -489,9 +587,10 @@ final class ServerWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     /// «Зупинити»: the attempt is dropped at once, without waiting for the system to answer (it may be showing its own window).
     private func stop() {
-        Servers.cancel(request)
+        task?.cancel()
+        slowHint?.cancel()
         attempt += 1
-        request = nil
+        task = nil
         busy = false
         spinner.stopAnimation(nil)
         cancel.title = "Скасувати"
@@ -702,6 +801,18 @@ func t33Selftest(base: URL, check: (String, Bool, String) -> Void) {
     let ghost = Share(name: "Привид", path: base.appendingPathComponent("T33/нема").path, remote: "", fs: "")
     ok("сервер: від'єднати те, чого нема, — повідомлення, не збій", Servers.unmount(ghost)?.contains("Привид") == true)
 
+    // A server that does not answer: the person gets the reason in seconds, not a spinner for minutes.
+    func port(_ a: String) -> UInt16? { target(a).flatMap { Servers.defaultPort($0.url) } }
+    ok("сервер: порт за схемою й порт із адреси", port("smb://nas/x") == 445 && port("https://dav.example.com/") == 443 && port("http://h:8080/") == 8080
+       && port("afp://h/x") == 548 && port("nfs://h/export") == nil, "\(String(describing: port("smb://nas/x")))")
+    var why: String?
+    var got = false
+    let probeTask = Servers.MountTask()
+    Servers.probe(host: "127.0.0.1", port: 1, timeout: 4, task: probeTask) { why = $0; got = true }
+    let until = Date().addingTimeInterval(6)
+    while !got && Date() < until { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05)) }
+    ok("сервер: порт, де ніхто не слухає, — відповідь одразу й словами", got && why?.contains("відмовляє") == true, why ?? "тиша")
+
     // The menu and the palette know the action.
     let ids = Actions.ids(Actions.buildMenu(Actions.all(nil)))
     let act = Actions.all(nil).first { $0.id == "server.connect" }
@@ -718,7 +829,7 @@ func serverMountCheck(_ address: String) -> Int32 {
     var outcome: MountOutcome?
     let ui = !CommandLine.arguments.contains("--no-ui")
     let guest = CommandLine.arguments.contains("--guest")
-    Servers.mount(t, allowUI: ui, guest: guest) { outcome = $0 }
+    _ = Servers.mount(t, allowUI: ui, guest: guest) { outcome = $0 }
     let deadline = Date().addingTimeInterval(45)
     while outcome == nil && Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1)) }
     guard case .mounted(let path)? = outcome else { print("FAIL підключення: \(outcome.map { "\($0)" } ?? "не дочекався відповіді")"); return 1 }
@@ -739,7 +850,7 @@ func serverMountCheck(_ address: String) -> Int32 {
     say(!names.isEmpty, "вміст читається: \(names.sorted().joined(separator: ", "))")
     // A second connect to the same address must not break: either the same folder or «вже підключена».
     var again: MountOutcome?
-    Servers.mount(t, allowUI: ui, guest: guest) { again = $0 }
+    _ = Servers.mount(t, allowUI: ui, guest: guest) { again = $0 }
     let d2 = Date().addingTimeInterval(30)
     while again == nil && Date() < d2 { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1)) }
     if case .mounted(let p2)? = again { say(p2 == path, "повторне підключення веде в ту саму теку") } else { say(false, "повторне підключення: \(again.map { "\($0)" } ?? "тиша")") }
