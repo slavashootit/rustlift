@@ -28,7 +28,7 @@ enum Nav {
     private static let visits = DispatchQueue(label: "rustlift.history", qos: .utility)
     /// Off the main thread: history writes never slow a folder change.
     static func visit(_ url: URL) {
-        let p = url.standardizedFileURL.path
+        let p = url.std.path
         visits.async { Core.navVisit(p) }
     }
 

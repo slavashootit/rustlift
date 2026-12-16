@@ -97,15 +97,18 @@ final class Sidebar: NSView {
                                       .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey,
                                       .volumeIsInternalKey, .volumeIsEjectableKey, .volumeIsRemovableKey,
                                       .volumeLocalizedFormatDescriptionKey, .volumeIsBrowsableKey, .volumeIsLocalKey]
-        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
+        let mountTypes = Dictionary(Servers.mountTable().map { ($0.on, $0.type) }, uniquingKeysWith: { $1 })
         var mounted: [Volume] = []
         let images = DiskImages.mounts()
         let throwaway = images.temporary
         for u in urls {
+            // Network folders are left out before anything is asked of them: a silent server would hold the window.
+            if Servers.remoteTypes[mountTypes[u.path] ?? ""] != nil { continue }
             guard let v = try? u.resourceValues(forKeys: Set(keys)), v.volumeIsBrowsable ?? true else { continue }
             // Disk images attached from a temporary folder (test disks of the validators, installers being unpacked)
             // are not the user's disks: never listed, never remembered «у шухляді».
-            if throwaway.contains(u.standardizedFileURL.path) { continue }
+            if throwaway.contains(u.std.path) { continue }
             // A network folder is not a disk of the catalog: it gets its own rows under the disks (T33, `Servers.shares`).
             if u.path.hasPrefix("/System/Volumes") || !(v.volumeIsLocal ?? true) { continue }
             // exFAT and other non-APFS disks report 0 for "important usage"; fall back to plain free space.
@@ -116,7 +119,7 @@ final class Sidebar: NSView {
                                   total: UInt64(v.volumeTotalCapacity ?? 0), free: free,
                                   fs: v.volumeLocalizedFormatDescription ?? "",
                                   removable: !isInternal || (v.volumeIsEjectable ?? false) || (v.volumeIsRemovable ?? false),
-                                  online: true, last_seen: 0, image: images.all.contains(u.standardizedFileURL.path)))
+                                  online: true, last_seen: 0, image: images.all.contains(u.std.path)))
         }
         volumes = Core.mergeVolumes(mounted)
         shares = Servers.shares()
@@ -212,8 +215,8 @@ final class Sidebar: NSView {
         header("Улюблені", section: "favorites", plus: ("Додати поточну теку активної панелі (⌃⌘T) — або перетягни сюди теку", { [weak lib] in lib?.addCurrentFolder() }))
         let fm = FileManager.default
         for (i, f) in lib.favorites.enumerated() {
-            let url = URL(fileURLWithPath: f.path)
-            let here = fm.fileExists(atPath: f.path)
+            let url = URL(fileURLWithPath: f.path, isDirectory: true)
+            let here = Servers.isRemote(f.path) || fm.fileExists(atPath: f.path)
             let onServer = !here && Servers.bridgeTarget(for: f.path) != nil
             item(icon: LibraryController.icon(f), title: LibraryController.displayName(f), right: here ? "" : (onServer ? "сервер" : "у шухляді"), selected: here && isCurrent(url),
                  tip: (onServer ? "Тека на сервері: клік підключить сервер і відкриє її" : f.path.replacingOccurrences(of: fm.homeDirectoryForCurrentUser.path, with: "~"))
@@ -231,7 +234,7 @@ final class Sidebar: NSView {
             slots.append(Slot(view: l, section: "projects", index: 0))
         }
         for (i, p) in lib.projects.enumerated() {
-            item(icon: "folder.badge.person.crop", title: p.name, right: "", selected: p.folders.contains { isCurrent(URL(fileURLWithPath: $0)) },
+            item(icon: "folder.badge.person.crop", title: p.name, right: "", selected: p.folders.contains { isCurrent(URL(fileURLWithPath: $0, isDirectory: true)) },
                  tip: p.folders.joined(separator: "\n") + "\nПеретягни — змінити порядок. Правий клік — прибрати з меню",
                  click: { [weak lib] in lib?.open(p) }, menu: { [weak lib] in lib?.projectMenu(for: p, at: i) }, slot: ("projects", i))
         }
@@ -310,7 +313,7 @@ final class Sidebar: NSView {
     /// T33: connected network folders, then saved servers that are not connected (dimmed, one click to connect).
     private func serverRows() {
         for s in shares {
-            let url = URL(fileURLWithPath: s.path)
+            let url = URL(fileURLWithPath: s.path, isDirectory: true)
             let address = URL(string: s.remote).map { Servers.display($0) } ?? ""
             item(icon: "externaldrive.connected.to.line.below", title: s.name, right: "", selected: isCurrent(url),
                  tip: "\(address.isEmpty ? s.path : address)\n\(s.path)\(s.fs.isEmpty ? "" : "\n" + s.fs)\nПравий клік — від'єднати, додати в обрані",
@@ -411,7 +414,7 @@ final class Sidebar: NSView {
         return m
     }
 
-    private func isCurrent(_ url: URL) -> Bool { current?.standardizedFileURL.path == url.standardizedFileURL.path }
+    private func isCurrent(_ url: URL) -> Bool { current?.std.path == url.std.path }
 
     // MARK: drag and drop inside the sidebar (T15)
 
@@ -431,7 +434,7 @@ final class Sidebar: NSView {
 
     private func folders(_ info: NSDraggingInfo) -> [String] {
         let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        return urls.filter { $0.hasDirectoryPath || (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }.map { $0.standardizedFileURL.path }
+        return urls.filter { $0.hasDirectoryPath || (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }.map { $0.std.path }
     }
 
     /// What a drop would do: "section", "item" (same list), "add" (folders onto Улюблені/Проєкти), nil = nothing.
@@ -708,7 +711,7 @@ enum DiskImages {
         for im in images {
             guard let path = im["image-path"] as? String, !onlyTemporary || isTemporary(path) else { continue }
             for e in im["system-entities"] as? [[String: Any]] ?? [] {
-                if let mp = e["mount-point"] as? String { out.insert(URL(fileURLWithPath: mp).standardizedFileURL.path) }
+                if let mp = e["mount-point"] as? String { out.insert(URL(fileURLWithPath: mp).std.path) }
             }
         }
         return out

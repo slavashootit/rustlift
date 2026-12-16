@@ -10,7 +10,14 @@ struct Entry: Decodable, Hashable {
     let size: UInt64
     let mtime: Int64
     let ext: String
-    var url: URL { URL(fileURLWithPath: path) }
+    /// The kind is said outright: without it URL asks the disk (lstat), and a silent server would hold the main thread.
+    var url: URL { URL(fileURLWithPath: path, isDirectory: is_dir && !is_link) }
+}
+
+extension URL {
+    /// `standardizedFileURL`, except on a server: there the path stays as it is, because the system version asks the disk
+    /// whether the path exists, and a silent server would hold the main thread.
+    var std: URL { isFileURL && Servers.isRemote(path) ? self : standardizedFileURL }
 }
 
 struct Listing: Decodable { let path: String; let entries: [Entry] }

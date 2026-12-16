@@ -128,8 +128,10 @@ final class InfoController: NSObject, NSWindowDelegate {
             post { $0.stats = s; $0.sized = true }
             // Durations come after the sizes: ffprobe is slow on a first visit (cached afterwards).
             var total = 0.0, i = 0
-            while i < s.av.count, !token.on {
-                let chunk = Array(s.av[i..<min(i + 24, s.av.count)])
+            // On a server every probe is a download: a folder there gets sizes only, a single file is still read below.
+            let av = urls.contains { Servers.isRemote($0.path) } ? [] : s.av
+            while i < av.count, !token.on {
+                let chunk = Array(av[i..<min(i + 24, av.count)])
                 total += ((try? Core.probe(chunk)) ?? []).reduce(0) { $0 + $1.duration }
                 i += chunk.count
                 let (t, n) = (total, i)

@@ -65,10 +65,13 @@ if [[ -z "$RCLONE" ]]; then
 else
   fport=$((30000 + RANDOM % 10000))
   mkdir -p "$work/ftp/Монтаж"; echo "тест" > "$work/ftp/Монтаж/сценарій.txt"; echo x > "$work/ftp/кадр.jpg"
-  "$RCLONE" serve ftp "$work/ftp" --addr 127.0.0.1:$fport --user t --pass t >"$work/ftp.out" 2>&1 &
+  mkdir -p "$work/ftp/Архів"; echo x > "$work/ftp/Архів/нотатка.txt"
+  # A real clip: the app must not read it by itself (one ffprobe over FTP is enough to break the connection).
+  command -v ffmpeg >/dev/null && ffmpeg -v error -f lavfi -i testsrc=s=1280x720:r=25 -t 20 -c:v mjpeg -q:v 2 "$work/ftp/кліп.mov" </dev/null
+  "$RCLONE" serve ftp "$work/ftp" --addr 127.0.0.1:$fport --user t --pass t --dir-cache-time 1s >"$work/ftp.out" 2>&1 &
   pids+=($!)
   for i in {1..20}; do nc -z 127.0.0.1 $fport 2>/dev/null && break; sleep 0.3; done
-  live=$(RUSTLIFT_TEST_PASSWORD=t timeout 150 "$APP" --server-mount-check "ftp://t@127.0.0.1:$fport/" 2>&1)
+  live=$(RUSTLIFT_TEST_SERVER_DIR="$work/ftp" RUSTLIFT_TEST_PASSWORD=t timeout 150 "$APP" --server-mount-check "ftp://t@127.0.0.1:$fport/" 2>&1)
   echo "$live" | grep -q "усе гаразд" && ok "FTP: монтується через rclone, читається, від'єднується, rclone зупиняється" || { bad "FTP"; echo "$live"; }
   live=$(RUSTLIFT_TEST_PASSWORD=t timeout 150 "$APP" --server-mount-check "t@127.0.0.1:$fport/Монтаж" 2>&1)
   echo "$live" | grep -q "усе гаразд" && ok "FTP без схеми в адресі: Rustlift сам визначив, що це FTP" || { bad "FTP без схеми"; echo "$live"; }

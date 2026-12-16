@@ -212,14 +212,28 @@ enum Servers {
 
     /// The system's mount table, read at once (no waiting for servers).
     static func mountTable() -> [MountLine] {
-        var table: UnsafeMutablePointer<statfs>?
-        let n = getmntinfo(&table, MNT_NOWAIT)
-        guard n > 0, let table else { return [] }
+        // getfsstat into our own buffer: getmntinfo shares one buffer between threads, and this is asked from several.
+        let room = getfsstat(nil, 0, MNT_NOWAIT)
+        guard room > 0 else { return [] }
+        var table = Array(repeating: statfs(), count: Int(room) + 4)
+        let n = min(getfsstat(&table, Int32(table.count * MemoryLayout<statfs>.stride), MNT_NOWAIT), Int32(table.count))
+        guard n > 0 else { return [] }
         func text<T>(_ field: T) -> String {
             var f = field
             return withUnsafeBytes(of: &f) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
         }
         return (0..<Int(n)).map { MountLine(on: text(table[$0].f_mntonname), type: text(table[$0].f_fstypename), from: text(table[$0].f_mntfromname)) }
+    }
+
+    /// Does this path lie on a network folder? Read from the mount table only, so it never waits for the server.
+    static func isRemote(_ path: String) -> Bool { remoteRoot(of: path) != nil }
+
+    static func remoteRoot(of path: String) -> String? { remoteRoot(of: path, in: mountTable()) }
+
+    static func remoteRoot(of path: String, in table: [MountLine]) -> String? {
+        guard let m = table.filter({ $0.on == "/" || path == $0.on || path.hasPrefix($0.on + "/") }).max(by: { $0.on.count < $1.on.count }),
+              remoteTypes[m.type] != nil else { return nil }
+        return m.on
     }
 
     /// Network folders: under /Volumes (smb, afp, nfs, WebDAV) and the FTP/SFTP folders Rustlift mounts itself.
@@ -228,7 +242,7 @@ enum Servers {
         var out: [Share] = []
         for m in mountTable() {
             if let label = remoteTypes[m.type], m.on.hasPrefix("/Volumes/"), !m.on.dropFirst(9).hasPrefix(".") {
-                let url = URL(fileURLWithPath: m.on)
+                let url = URL(fileURLWithPath: m.on, isDirectory: true)
                 let remote = (try? url.resourceValues(forKeys: [.volumeURLForRemountingKey]))?.volumeURLForRemounting?.absoluteString
                     ?? remoteAddress(type: m.type, from: m.from)
                 out.append(Share(name: url.lastPathComponent, path: m.on, remote: remote, fs: label))
@@ -837,9 +851,9 @@ extension AppDelegate {
     func openShare(_ path: String, inner: String = "") {
         sidebar.reloadVolumes()
         window.makeKeyAndOrderFront(nil)
-        active.go(URL(fileURLWithPath: path + inner))
+        active.go(URL(fileURLWithPath: path + inner, isDirectory: true))
         active.focusContent()
-        note("Підключено «\(URL(fileURLWithPath: path).lastPathComponent)»")
+        note("Підключено «\(URL(fileURLWithPath: path, isDirectory: true).lastPathComponent)»")
         refreshSidebars()
         if let why = Servers.takeWarning() {
             let a = NSAlert()
@@ -860,7 +874,7 @@ extension AppDelegate {
     /// `inner`: a folder inside the server to open after connecting (a favourite folder on a server).
     func connectSaved(_ address: String, inner: String = "") {
         guard case .success(let t) = Servers.parse(address) else { return }
-        if let s = Servers.mounted(t.shown, in: sidebar.shares) { active.go(URL(fileURLWithPath: s.path + inner)); return }
+        if let s = Servers.mounted(t.shown, in: sidebar.shares) { active.go(URL(fileURLWithPath: s.path + inner, isDirectory: true)); return }
         note("Підключаюся до \(t.shown)… Якщо сервер спитає пароль, macOS покаже своє вікно")
         var current: Servers.MountTask?
         current = Servers.mount(t, note: { [weak self] text in self?.note(text) }) { [weak self] outcome in
@@ -939,6 +953,43 @@ extension AppDelegate {
         }
     }
 
+    /// «Підключитися знову» in a pane whose FTP/SFTP server went silent: the stuck connection is taken away and a new one
+    /// opens the same folder. Files still on their way to the server are never dropped without a question.
+    func reconnect(_ p: Pane) {
+        let path = p.tab.url.path
+        guard let e = FTPBridge.entry(containing: path) else { p.load(); return }
+        let inner = String(path.dropFirst(e.path.count))
+        active = p
+        note("Підключаюся до сервера знову…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let pending = FTPBridge.pendingUploads(e)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let n = pending, n > 0 else { self.replaceConnection(e, inner: inner); return }
+                let a = NSAlert()
+                a.alertStyle = .warning
+                a.messageText = "На сервер ще не дійшли файли: \(n)"
+                a.informativeText = "Якщо підключитися знову зараз, їх доведеться скопіювати ще раз."
+                a.addButton(withTitle: "Зачекати")
+                a.addButton(withTitle: "Підключитися знову")
+                a.beginSheetModal(for: self.window) { r in if r == .alertSecondButtonReturn { self.replaceConnection(e, inner: inner) } }
+            }
+        }
+    }
+
+    private func replaceConnection(_ e: FTPBridge.Entry, inner: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let r = FTPBridge.tryUnmount(e, force: true)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if case .failed(let why) = r { self.note(why); return }
+                FTPBridge.finishUnmount(e)
+                self.sidebar.reloadVolumes()
+                self.connectSaved(e.address, inner: inner)
+            }
+        }
+    }
+
     /// Waits (up to five minutes) until rclone has sent everything, then disconnects.
     func waitForUploads(_ e: FTPBridge.Entry, then s: Share) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -956,7 +1007,7 @@ extension AppDelegate {
     /// Right click on a connected share in the sidebar.
     func shareMenu(for s: Share) -> NSMenu {
         let m = NSMenu()
-        let url = URL(fileURLWithPath: s.path)
+        let url = URL(fileURLWithPath: s.path, isDirectory: true)
         m.addItem(ClosureItem(title: "Відкрити", key: "") { [weak self] in self?.active.go(url) })
         m.addItem(ClosureItem(title: "Відкрити в новій вкладці", key: "") { [weak self] in self?.active.showInNewTab(url) })
         if let remote = URL(string: s.remote), !s.remote.isEmpty {
@@ -1081,6 +1132,14 @@ func t33Selftest(base: URL, check: (String, Bool, String) -> Void) {
        && !sniffs("smb://nas/x") && !sniffs("smb://nas:445/x") && !sniffs("ftp://nas:21") && !sniffs("https://nas:5006") && !sniffs("nas.example.com"))
     Servers.save { $0 = Servers.State() }
 
+    // Files on a server are recognised by the mount table: nothing there is read unless the person asks.
+    let mounts = [Servers.MountLine(on: "/", type: "apfs", from: "/dev/disk3s1"), Servers.MountLine(on: "/Volumes/Фото", type: "smbfs", from: "//nas/Фото"),
+                  Servers.MountLine(on: "/Users/x/mounts/nas", type: "nfs", from: "localhost:/"), Servers.MountLine(on: "/Volumes/Диск", type: "exfat", from: "/dev/disk6s1")]
+    ok("сервер: який шлях лежить на сервері, а який на диску", Servers.remoteRoot(of: "/Users/x/mounts/nas/Кліпи/a.mov", in: mounts) == "/Users/x/mounts/nas"
+       && Servers.remoteRoot(of: "/Volumes/Фото", in: mounts) == "/Volumes/Фото" && Servers.remoteRoot(of: "/Volumes/ФотоАрхів/a", in: mounts) == nil
+       && Servers.remoteRoot(of: "/Volumes/Диск/a.mov", in: mounts) == nil && Servers.remoteRoot(of: "/Users/x/Documents", in: mounts) == nil
+       && !Servers.isRemote(base.path))
+
     // Which mounted share is which address; busy shares explain themselves.
     let shares = [Share(name: "Монтаж", path: "/Volumes/Монтаж", remote: "smb://anna@nas.local/%D0%9C%D0%BE%D0%BD%D1%82%D0%B0%D0%B6", fs: "SMB"),
                   Share(name: "Фото", path: "/Volumes/Фото", remote: "smb://nas.local/Фото", fs: "SMB")]
@@ -1189,6 +1248,7 @@ func serverMountCheck(_ address: String) -> Int32 {
             say(left == 0, "черга спорожніла: файл дійшов на сервер")
             try? FileManager.default.removeItem(at: up)
             sleep(6)
+            browseCheck(bridged, say: say)
         }
         let why = Servers.unmount(share)
         if let bridged {
@@ -1200,6 +1260,63 @@ func serverMountCheck(_ address: String) -> Int32 {
     }
     print(failed == 0 ? "server-mount-check: усе гаразд" : "server-mount-check: помилок \(failed)")
     return failed == 0 ? 0 : 1
+}
+
+/// A pane walking over a server: media files are left alone, a new file shows after «Оновити теку», and a server that goes
+/// silent (rclone stopped with SIGSTOP) never holds the main thread.
+private func browseCheck(_ e: FTPBridge.Entry, say: (Bool, String) -> Void) {
+    func spin(_ seconds: TimeInterval, until done: () -> Bool = { false }) {
+        let end = Date().addingTimeInterval(seconds)
+        while !done() && Date() < end { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+    }
+    func took(_ work: () -> Void) -> Double { let t = Date(); work(); return Date().timeIntervalSince(t) }
+    let root = URL(fileURLWithPath: e.path, isDirectory: true)
+    let pane = Pane(start: root)
+    pane.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+    pane.load()
+    spin(10) { !pane.skeletonShown && !pane.entries.isEmpty }
+    say(pane.remote && !pane.entries.isEmpty, "панель показує теку сервера: \(pane.entries.count)")
+    let folders = pane.entries.filter(\.is_dir).map(\.url)
+    let clips = pane.entries.filter(Media.probeable).count
+    pane.setMode(.media)
+    spin(3)
+    say(pane.media.isEmpty && Thumbs.shared.strip(pane.entries.first?.path ?? "", duration: 5, update: {}).allSatisfy { $0 == nil },
+        "медіафайли на сервері (\(clips)) самі не читаються")
+    for f in folders {
+        pane.go(f)
+        spin(10) { !pane.skeletonShown }
+        say(pane.tab.url.path == f.path && pane.emptyText.isEmpty || pane.emptyText == "Порожньо", "тека «\(f.lastPathComponent)» відкрилась: \(pane.entries.count) \(pane.emptyText)")
+    }
+    // A file that appears on the server by itself (the validator tells where the server keeps its files).
+    if let dir = ProcessInfo.processInfo.environment["RUSTLIFT_TEST_SERVER_DIR"] {
+        pane.go(root)
+        spin(10) { !pane.skeletonShown }
+        let fresh = URL(fileURLWithPath: dir).appendingPathComponent("rustlift-check-new.txt")
+        try? "x".write(to: fresh, atomically: false, encoding: .utf8)
+        spin(2)
+        pane.refreshFolder()
+        spin(8) { pane.entries.contains { $0.name == fresh.lastPathComponent } }
+        say(pane.entries.contains { $0.name == fresh.lastPathComponent }, "«Оновити теку» показує новий файл із сервера")
+        try? FileManager.default.removeItem(at: fresh)
+    }
+    guard let first = folders.first else { return }   // a connection to a folder without folders: nothing to walk
+    let usual = Pane.silentServer
+    Pane.silentServer = 2
+    defer { Pane.silentServer = usual }
+    FTPBridge.forget(e, folder: first.path)
+    sleep(2)
+    kill(e.pid, SIGSTOP)
+    let worst = [took { pane.go(first) }, took { pane.up() }, took { pane.go(first) }, took { pane.sortBy("size", ascending: false) },
+                 took { _ = Servers.shares() }].max() ?? 9
+    say(worst < 0.6, "сервер мовчить, а вікно не чекає: найдовше \(Int(worst * 1000)) мс")
+    let wait = took { spin(4) { !pane.skeletonShown && !pane.emptyText.isEmpty } }
+    say(pane.emptyText.contains("не відповідає") && !pane.accessButton.isHidden && pane.accessButton.title == "Підключитися знову",
+        "панель каже про це сама через \(Int(wait)) с і дає кнопку: «\(pane.emptyText)»")
+    kill(e.pid, SIGCONT)
+    spin(15) { pane.emptyText.isEmpty }
+    say(!pane.skeletonShown && (pane.emptyText.isEmpty || pane.emptyText == "Порожньо"), "сервер ожив — тека показалась сама: \(pane.entries.count)")
+    pane.go(FileManager.default.temporaryDirectory)
+    spin(1)
 }
 
 /// `Rustlift --snapshot-t33 <префікс>`: the window and the sidebar section as pictures, with made-up servers.

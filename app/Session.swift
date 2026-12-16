@@ -39,12 +39,8 @@ enum SessionState {
     static func restoreTorn() -> [Torn] {
         guard abs(defaults.integer(forKey: "session.boot") - bootTime()) <= 2,
               let raw = defaults.array(forKey: "session.torn") as? [[String: Any]] else { return [] }
-        let fm = FileManager.default
         return raw.compactMap { d in
-            let urls = ((d["tabs"] as? [String]) ?? []).map { URL(fileURLWithPath: $0) }.filter {
-                var isDir: ObjCBool = false
-                return fm.fileExists(atPath: $0.path, isDirectory: &isDir) && isDir.boolValue
-            }
+            let urls = ((d["tabs"] as? [String]) ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }.filter(Pane.opensAsFolder)
             guard !urls.isEmpty else { return nil }
             var frame = NSRectFromString((d["frame"] as? String) ?? "")
             if frame.width < 420 || frame.height < 300 { frame = NSRect(x: 120, y: 120, width: 900, height: 560) }
@@ -65,17 +61,13 @@ enum SessionState {
         // A different boot time = the Mac was restarted since the last save (or nothing was saved yet).
         guard abs(defaults.integer(forKey: "session.boot") - bootTime()) <= 2 else { return (fresh, fresh, true) }
         func side(_ key: String) -> Side {
-            let fm = FileManager.default
-            let urls = (defaults.stringArray(forKey: "session." + key) ?? []).map { URL(fileURLWithPath: $0) }.filter {
-                var d: ObjCBool = false
-                return fm.fileExists(atPath: $0.path, isDirectory: &d) && d.boolValue
-            }
+            let urls = (defaults.stringArray(forKey: "session." + key) ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }.filter(Pane.opensAsFolder)
             guard !urls.isEmpty else { return fresh }
             // One folder — one tab; the folder that was in front stays in front.
-            let front = urls[min(max(defaults.integer(forKey: "session." + key + "Index"), 0), urls.count - 1)].standardizedFileURL.path
+            let front = urls[min(max(defaults.integer(forKey: "session." + key + "Index"), 0), urls.count - 1)].std.path
             var seen = Set<String>()
-            let once = urls.filter { seen.insert($0.standardizedFileURL.path).inserted }
-            return Side(tabs: once, index: once.firstIndex { $0.standardizedFileURL.path == front } ?? 0)
+            let once = urls.filter { seen.insert($0.std.path).inserted }
+            return Side(tabs: once, index: once.firstIndex { $0.std.path == front } ?? 0)
         }
         return (side("left"), side("right"), false)
     }
@@ -100,8 +92,8 @@ func t24Selftest(base: URL, check: (String, Bool, String) -> Void) {
     SessionState.bootTime = { 5000 }             // the Mac was restarted
     let reboot = SessionState.restore()
     let dl = SessionState.downloads.path
-    func paths(_ s: SessionState.Side) -> [String] { s.tabs.map { $0.standardizedFileURL.path } }
-    let (pa, pb, pc) = (a.standardizedFileURL.path, b.standardizedFileURL.path, c.standardizedFileURL.path)
+    func paths(_ s: SessionState.Side) -> [String] { s.tabs.map { $0.std.path } }
+    let (pa, pb, pc) = (a.std.path, b.std.path, c.std.path)
     check("запуск: вкладки обох панелей як були при закритті (зниклі теки пропускаються); після перезавантаження Мака — Downloads з обох боків",
           first.fresh && paths(first.left) == [dl] && paths(again.left) == [pa, pc] && again.left.index == 1 && paths(again.right) == [pb]
             && paths(gone.left) == [pa] && gone.left.index == 0 && reboot.fresh && paths(reboot.left) == [dl] && paths(reboot.right) == [dl],

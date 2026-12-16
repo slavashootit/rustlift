@@ -677,6 +677,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
         let durText = secs > 0 ? ", \(Media.duration(secs)) \(clips.count == 1 ? "тривалість" : "сумарно")" : ""
         let left = p.skeletonShown ? "Читаю теку…" : (sel.isEmpty ? "Об'єктів: \(p.entries.count)" : "Обрано \(sel.count) з \(p.entries.count)" + (total > 0 ? ", \(T.size(total))" : "")) + durText
         // exFAT and other non-APFS disks report 0 for "important usage" (same fallback as the disk cassettes).
+        // Not asked on a server: the answer may take as long as the server likes, and this runs at every click.
+        if Servers.isRemote(p.tab.url.path) { return (left, "") }
         let rv = try? p.tab.url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         let important = rv?.volumeAvailableCapacityForImportantUsage ?? 0
         let free: Int64? = important > 0 ? important : rv?.volumeAvailableCapacity.map(Int64.init)
@@ -843,7 +845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
     @discardableResult
     func startTransfer(_ urls: [URL], to dir: URL, kind: Core.Kind) -> (job: UInt64?, queued: [URL]) {
         if SmartPane.isSmart(dir) { showError(SmartPane.readOnly); return (nil, []) }
-        var srcs = urls.filter { $0.standardizedFileURL.deletingLastPathComponent() != dir.standardizedFileURL || kind == .copy }
+        var srcs = urls.filter { $0.std.deletingLastPathComponent() != dir.std || kind == .copy }
         guard !srcs.isEmpty else { return (nil, []) }
         let all = srcs
         // Anything on an unplugged disk (source or destination) waits in the queue (T9) — if that feature is on.
@@ -949,13 +951,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
                 if s.state == "done" { logActivity(statusJob.stringValue.replacingOccurrences(of: ". ⌘Z — прибрати", with: "").replacingOccurrences(of: ". ⌘Z — повернути", with: "")) }
                 left.load(keepSelection: true)
                 right.load(keepSelection: true)
-                for p in [left!, right!] where p.tab.url.standardizedFileURL == j.dest.standardizedFileURL {
+                for p in [left!, right!] where p.tab.url.std == j.dest.std {
                     p.select(paths: Set(pairs.map(\.1)))
                     p.land(Set(pairs.map(\.1)))   // T29: the new rows settle and flash
                 }
                 // T30: the new folder itself gets selected where it appeared.
                 if let gathered, !pairs.isEmpty {
-                    for p in [left!, right!] where p.tab.url.standardizedFileURL == j.dest.deletingLastPathComponent().standardizedFileURL {
+                    for p in [left!, right!] where p.tab.url.std == j.dest.deletingLastPathComponent().std {
                         p.select(paths: [gathered])
                         p.land([gathered])
                     }
@@ -1233,7 +1235,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
         if active.archive != nil { showError(Archive.readOnly); return }
         let dir = active.tab.url
         guard move else { transfer(urls, to: dir, kind: .copy); return }
-        if urls.allSatisfy({ $0.standardizedFileURL.deletingLastPathComponent() == dir.standardizedFileURL }) {
+        if urls.allSatisfy({ $0.std.deletingLastPathComponent() == dir.std }) {
             note("Ці файли вже в цій теці"); NSSound.beep(); return
         }
         let r = startTransfer(urls, to: dir, kind: .move)
@@ -1262,7 +1264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
         guard needs(.eject) else { return }
         let vols = sidebar.volumes.filter { $0.online && $0.path != "/" }
         let sel = active.selectedEntries().map(\.path)
-        let here = active.tab.url.standardizedFileURL.path
+        let here = active.tab.url.std.path
         let pick = vols.first { sel.count == 1 && sel[0] == $0.path }
             ?? vols.filter { here == $0.path || here.hasPrefix($0.path + "/") }.max { $0.path.count < $1.path.count }
         // A connected network folder: ⌘E unmounts it, as the eject button does for a disk.

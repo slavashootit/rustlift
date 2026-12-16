@@ -161,6 +161,7 @@ enum Actions {
             Act(id: "nav.back", title: "Назад", menu: "Перехід", sc: ("[", [.command]), icon: "chevron.left", run: { a?.active.back() }),
             Act(id: "nav.forward", title: "Вперед", menu: "Перехід", sc: ("]", [.command]), icon: "chevron.right", run: { a?.active.forward() }),
             Act(id: "nav.up", title: "Вгору", menu: "Перехід", sc: (up, [.command]), run: { a?.active.up() }),
+            Act(id: "nav.reload", title: "Оновити теку", menu: "Перехід", sc: ("r", [.command, .option]), icon: "arrow.clockwise", run: { a?.active.refreshFolder() }),
             Act(id: "nav.jump", title: "Перейти до теки…", menu: "Перехід", sc: ("p", [.command]), icon: "arrow.turn.down.right", run: { a?.showJump() }),
             Act(id: "palette.show", title: "Палітра дій…", menu: "Перехід", sc: ("k", [.command]), icon: "command", run: { a?.showPalette() }),
             Act.sep("Перехід"),

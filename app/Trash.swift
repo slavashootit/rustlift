@@ -39,7 +39,7 @@ enum Trash {
 
     /// One «Смітник» (the user, 2026-12-08): the home trash folder also shows what lies in the disks' trashes.
     static func merged(into url: URL) -> [String] {
-        guard url.standardizedFileURL.path == home.standardizedFileURL.path else { return [] }
+        guard url.std.path == home.std.path else { return [] }
         return all().dropFirst().map(\.url.path)
     }
 
@@ -53,8 +53,8 @@ enum Trash {
     }
 
     static func isTrash(_ url: URL) -> Bool {
-        let p = url.standardizedFileURL.path
-        return all().contains { p == $0.url.standardizedFileURL.path }
+        let p = url.std.path
+        return all().contains { p == $0.url.std.path }
     }
 
     /// Top-level items of one trash; nil when macOS does not let us read it (no Full Disk Access).

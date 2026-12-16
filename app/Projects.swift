@@ -176,6 +176,7 @@ final class LibraryController {
         if !f.name.isEmpty { return f.name }
         if f.path == "/Applications" { return "Програми" }
         if f.path == FileManager.default.homeDirectoryForCurrentUser.path { return "Домівка" }
+        if Servers.isRemote(f.path) { return (f.path as NSString).lastPathComponent.precomposedStringWithCanonicalMapping }   // a server is not asked
         return FileManager.default.displayName(atPath: f.path).precomposedStringWithCanonicalMapping
     }
 
@@ -206,8 +207,8 @@ final class LibraryController {
 
     func open(_ f: Fav) {
         guard let app else { return }
-        if FileManager.default.fileExists(atPath: f.path) {
-            app.active.go(URL(fileURLWithPath: f.path))
+        if Servers.isRemote(f.path) || FileManager.default.fileExists(atPath: f.path) {
+            app.active.go(URL(fileURLWithPath: f.path, isDirectory: true))
             app.active.focusContent()
         } else if let server = Servers.bridgeTarget(for: f.path) {
             // A folder on an FTP/SFTP server that is not connected now: connect, then open it.

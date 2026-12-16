@@ -14,6 +14,8 @@ final class Thumbs {
 
     func poster(_ path: String, size: CGSize, scale: CGFloat, done: @escaping (NSImage) -> Void) -> NSImage? {
         if let p = posters.object(forKey: path as NSString) { return p }
+        // A thumbnail reads the file itself: on a server that is a download per file, and it can stall the whole connection.
+        if Servers.isRemote(path) { return nil }
         let req = QLThumbnailGenerator.Request(fileAt: URL(fileURLWithPath: path), size: size, scale: scale, representationTypes: .thumbnail)
         QLThumbnailGenerator.shared.generateBestRepresentation(for: req) { [weak self] rep, _ in
             guard let img = rep?.nsImage else { return }
@@ -28,6 +30,7 @@ final class Thumbs {
     /// Frames for scrubbing; `update` fires on the main thread as each frame arrives.
     func strip(_ path: String, duration: Double, update: @escaping () -> Void) -> [CGImage?] {
         if let s = strips[path] { return s }
+        if Servers.isRemote(path) { return Array(repeating: nil, count: Self.frames) }
         strips[path] = Array(repeating: nil, count: Self.frames)
         stripOrder.append(path)
         if stripOrder.count > 60, let old = stripOrder.first { // keep memory bounded

@@ -71,6 +71,10 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
     private let skeleton = SkeletonView()
     private var skeletonTop: NSLayoutConstraint?
     private var loadGen = 0
+    /// The open folder is on a server: nothing in it is read or asked about on the main thread, and no media info by itself.
+    private(set) var remote = false
+    /// How long a server may keep silent before the pane says so and offers to connect again.
+    static var silentServer: TimeInterval = 12
     private var loading = false
     private var pendingSelect: Set<String>?
     /// The biggest file of the folder: the size bar is a share of it (T29).
@@ -87,6 +91,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
     private let gridScroll = NSScrollView()
     private let emptyLabel = label("", T.ui(13), T.muted)
     /// Shown under the empty-folder text when macOS keeps us out (the Trash without Full Disk Access).
+    private static let accessTip = "Системні параметри → Приватність і безпека → Повний доступ до диска. Увімкни Rustlift, потім перезапусти його"
     let accessButton = NSButton(title: "Відкрити налаштування доступу", target: nil, action: nil)
     private var watcher: DispatchSourceFileSystemObject?
     private var thumbs = NSCache<NSString, NSImage>()
@@ -160,7 +165,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         accessButton.controlSize = .large
         accessButton.translatesAutoresizingMaskIntoConstraints = false
         accessButton.isHidden = true
-        accessButton.toolTip = "Системні параметри → Приватність і безпека → Повний доступ до диска. Увімкни Rustlift, потім перезапусти його"
+        accessButton.toolTip = Self.accessTip
         accessButton.target = self
         accessButton.action = #selector(openAccessSettings)
         [tabsBg, tabsLine, tabBar, crumbArea, crumbs, pathField, crumbLine, tableScroll, gridScroll, emptyLabel, accessButton].forEach(addSubview)
@@ -336,12 +341,12 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         if !pathField.isHidden { hidePathField() }
         crumbs.arrangedSubviews.forEach { $0.removeFromSuperview() }
         var parts: [URL] = []
-        var u = tab.url.standardizedFileURL
+        var u = tab.url.std
         let smart = SmartPane.isSmart(u)
-        let volumeRoot = (try? u.resourceValues(forKeys: [.volumeURLKey]))?.volume?.standardizedFileURL
+        let volumeRoot = remote ? Servers.remoteRoot(of: u.path).map { URL(fileURLWithPath: $0, isDirectory: true) } : (try? u.resourceValues(forKeys: [.volumeURLKey]))?.volume?.std
         while true {
             parts.insert(u, at: 0)
-            if smart || u.path == "/" || u == volumeRoot { break }
+            if smart || u.path == "/" || u == volumeRoot || (remote && u.path == volumeRoot?.path) { break }
             u = u.deletingLastPathComponent()
         }
         for (i, p) in parts.enumerated() {
@@ -375,6 +380,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
     private func displayName(_ u: URL) -> String {
         if let t = SmartPane.title(u) { return t }
         if u.path == "/" { return (try? u.resourceValues(forKeys: [.volumeNameKey]))?.volumeName ?? "Macintosh HD" }
+        if Servers.isRemote(u.path) { return u.lastPathComponent.precomposedStringWithCanonicalMapping }
         let localized = (try? u.resourceValues(forKeys: [.localizedNameKey]))?.localizedName
         return (localized ?? FileManager.default.displayName(atPath: u.path)).precomposedStringWithCanonicalMapping
     }
@@ -392,15 +398,14 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
 
     /// Replaces this pane's tabs (a project's workspace); folders that no longer exist are skipped.
     func setTabs(_ urls: [URL]) {
-        let fm = FileManager.default
-        let ok = urls.filter { var d: ObjCBool = false; return fm.fileExists(atPath: $0.path, isDirectory: &d) && d.boolValue }
+        let ok = urls.filter(Self.opensAsFolder)
         guard !ok.isEmpty else { return }
         tabs = ok.map { Tab($0) }
         tabIndex = 0
         selectTab(0)
     }
 
-    private static func same(_ a: URL, _ b: URL) -> Bool { a.standardizedFileURL.path == b.standardizedFileURL.path }
+    private static func same(_ a: URL, _ b: URL) -> Bool { a.std.path == b.std.path }
 
     func tabIndex(of url: URL) -> Int? { tabs.firstIndex { Self.same($0.url, url) } }
 
@@ -633,9 +638,27 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
 
     // MARK: navigation
 
-    func go(_ url: URL, push: Int = 1) {
+    /// Is this a folder to list? On a server nobody is asked here: the answer could keep the whole window waiting, so the
+    /// listing in the background finds out. Only a path through an archive is checked, to open it as one.
+    static func opensAsFolder(_ url: URL) -> Bool {
+        if Servers.isRemote(url.path), !url.pathComponents.contains(where: { Core.isArchive($0) }) { return true }
         var isDir: ObjCBool = false
-        let real = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    /// «Оновити теку»: on an FTP/SFTP server the remembered list is dropped first, so the server is asked anew.
+    func refreshFolder() {
+        guard let e = FTPBridge.entry(containing: tab.url.path) else { load(keepSelection: true); return }
+        let path = tab.url.path
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            FTPBridge.forget(e, folder: path)
+            usleep(1_200_000)   // macOS keeps its own copy of the list for a second (actimeo=1)
+            DispatchQueue.main.async { if let self, self.tab.url.path == path { self.load(keepSelection: true) } }
+        }
+    }
+
+    func go(_ url: URL, push: Int = 1) {
+        let real = Self.opensAsFolder(url)
         // An archive (or a folder inside one) opens like a folder (T16).
         guard real || SmartPane.isSmart(url) || (Prefs.on(.archives) && Core.archiveSplit(url.path) != nil) else { return }
         let t = tab
@@ -649,7 +672,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
     func forward() { if tab.index < tab.history.count - 1 { tab.index += 1; load(push: 1) } }
 
     func up() {
-        let cur = tab.url.standardizedFileURL
+        let cur = tab.url.std
         guard cur.path != "/", !SmartPane.isSmart(cur) else { return }
         let parent = cur.deletingLastPathComponent()
         go(parent, push: -1)
@@ -713,7 +736,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
     private func listBudgeted(_ path: String, hidden: Bool, late: @escaping (Result<[Entry], Error>) -> Void) -> Result<[Entry], Error>? {
         let w = ListWait()
         let slow = Self.slowMillis
-        let more = Trash.merged(into: URL(fileURLWithPath: path))
+        let more = Trash.merged(into: URL(fileURLWithPath: path, isDirectory: true))
         DispatchQueue.global(qos: .userInteractive).async {
             if slow > 0 { usleep(slow * 1000) }
             let r = Result { () -> [Entry] in
@@ -739,8 +762,8 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
 
     func load(keepSelection: Bool = false, push: Int = 0) {
         let previous = keepSelection ? Set(selectedEntries().map(\.path)) : []
-        var isDir: ObjCBool = false
-        let real = FileManager.default.fileExists(atPath: tab.url.path, isDirectory: &isDir) && isDir.boolValue
+        let real = Self.opensAsFolder(tab.url)
+        remote = Servers.isRemote(tab.url.path)
         archive = real || SmartPane.isSmart(tab.url) || !Prefs.on(.archives) ? nil : Core.archiveSplit(tab.url.path)
         loadGen += 1
         let gen = loadGen
@@ -767,12 +790,35 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
                 rebuildTabs(); rebuildCrumbs()
                 showSkeleton()
                 host?.paneChanged(self)
+                if remote {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.silentServer) { [weak self] in
+                        guard let self, gen == self.loadGen, self.skeletonShown else { return }
+                        self.hideSkeleton()
+                        // The listing goes on: if the server wakes up, the folder still appears.
+                        self.serverTrouble("Сервер довго не відповідає")
+                        self.host?.paneChanged(self)
+                    }
+                }
             }
         } else {
             let result = Result { try Core.archiveDir(tab.url.path, password: Archive.passwords[archive!.archive], hidden: showHidden).entries }
             finishLoad(result, previous: previous, keepSelection: keepSelection, push: push, real: real)
         }
     }
+
+    /// For the checks: what the empty pane says.
+    var emptyText: String { emptyLabel.stringValue }
+
+    /// Words in the empty pane, and for an FTP/SFTP server the button that connects anew.
+    private func serverTrouble(_ text: String) {
+        emptyLabel.stringValue = text
+        accessButton.title = "Підключитися знову"
+        accessButton.toolTip = "Закрити зависле з'єднання й відкрити цю теку через нове"
+        accessButton.action = #selector(reconnectServer)
+        accessButton.isHidden = FTPBridge.entry(containing: tab.url.path) == nil
+    }
+
+    @objc private func reconnectServer() { (NSApp.delegate as? AppDelegate)?.reconnect(self) }
 
     private func showSkeleton() {
         // The column header stays where it is: the list does not jump down when the rows arrive.
@@ -809,7 +855,12 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
                         self?.load()
                     }
                 }
+            } else if remote, archive == nil {
+                serverTrouble("Сервер не віддав теку: \(msg)")
             } else {
+                accessButton.title = "Відкрити налаштування доступу"
+                accessButton.toolTip = Self.accessTip
+                accessButton.action = #selector(openAccessSettings)
                 emptyLabel.stringValue = archive != nil ? "Не вдалося відкрити архів: \(msg)"
                     : (Trash.isTrash(tab.url) ? Trash.noAccess : "Немає доступу: \(msg)")
                 // No access → the button that opens exactly the right page of System Settings.
@@ -848,7 +899,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
     private func startProbing() {
         probeGeneration += 1
         let gen = probeGeneration
-        let todo = archive != nil || !Prefs.on(.media) ? [] : entries.filter { Media.probeable($0) && media[$0.path] == nil }.map(\.path)
+        let todo = archive != nil || remote || !Prefs.on(.media) ? [] : entries.filter { Media.probeable($0) && media[$0.path] == nil }.map(\.path)
         guard !todo.isEmpty else { return }
         let batches = stride(from: 0, to: todo.count, by: 12).map { Array(todo[$0..<min($0 + 12, todo.count)]) }
         for batch in batches {
@@ -886,9 +937,10 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         select(paths: keep)
     }
 
-    private func sortEntries() {
+    /// `fresh`: the entries come straight from the core (already by name).
+    private func sortEntries(fresh: Bool = true) {
         let key = tab.sortKey, asc = tab.ascending
-        guard key != "name" || !asc else { return } // the core already returns folders first, natural order
+        guard key != "name" || !asc || !fresh else { return } // the core already returns folders first, natural order
         // By date: folders and files in one timeline (folders on top would break the order).
         let foldersFirst = key != "mtime"
         entries.sort { a, b in
@@ -922,7 +974,19 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         watcher = nil
         // Inside an archive: watch the archive file's folder, so a changed archive reloads.
         let watched = archive.map { ($0.archive as NSString).deletingLastPathComponent } ?? tab.url.path
-        let fd = open(watched, O_EVTONLY)
+        guard remote else { startWatching(open(watched, O_EVTONLY)); return }
+        // A server may keep even `open` waiting: not on the main thread.
+        let gen = loadGen
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let fd = open(watched, O_EVTONLY)
+            DispatchQueue.main.async {
+                guard let self, gen == self.loadGen else { if fd >= 0 { DispatchQueue.global(qos: .utility).async { close(fd) } }; return }
+                self.startWatching(fd)
+            }
+        }
+    }
+
+    private func startWatching(_ fd: Int32) {
         guard fd >= 0 else { return }
         let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
         src.setEventHandler { [weak self] in
@@ -930,7 +994,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
             NSObject.cancelPreviousPerformRequests(withTarget: self as Any, selector: #selector(Pane.reloadSoon), object: nil)
             self?.perform(#selector(Pane.reloadSoon), with: nil, afterDelay: 0.15)
         }
-        src.setCancelHandler { close(fd) }
+        src.setCancelHandler { DispatchQueue.global(qos: .utility).async { close(fd) } }
         src.resume()
         watcher = src
     }
@@ -949,7 +1013,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
     func select(paths: Set<String>) {
         // The folder is still loading (grey rows): the wish waits for the list.
         if !skeleton.isHidden { pendingSelect = paths; return }
-        let idx = IndexSet(entries.indices.filter { paths.contains(entries[$0].path) || paths.contains(URL(fileURLWithPath: entries[$0].path).standardizedFileURL.path) })
+        let idx = IndexSet(entries.indices.filter { paths.contains(entries[$0].path) || paths.contains(entries[$0].url.std.path) })
         table.selectRowIndexes(idx, byExtendingSelection: false)
         grid.selectionIndexPaths = Set(idx.map { IndexPath(item: $0, section: 0) })
         if let first = idx.first {
@@ -1071,7 +1135,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
             cell.text.stringValue = e.name
             cell.text.font = T.ui(13)
             cell.text.textColor = e.hidden ? T.muted : T.fg
-            let icon = archive != nil ? Archive.icon(for: e) : NSWorkspace.shared.icon(forFile: e.path)
+            let icon = archive != nil || remote ? Archive.icon(for: e) : NSWorkspace.shared.icon(forFile: e.path)
             if let thumb = cell.thumb {
                 thumb.fallback = icon
                 thumb.duration = m?.duration ?? 0
@@ -1130,8 +1194,10 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         tab.sortKey = key
         tab.ascending = d.ascending
         let keep = Set(selectedEntries().map(\.path))
-        entries = (try? Core.list(tab.url.path, hidden: showHidden).entries) ?? entries
-        sortEntries()
+        // A server is not asked again just to change the order.
+        let fresh = remote ? nil : try? Core.list(tab.url.path, hidden: showHidden).entries
+        entries = fresh ?? entries
+        sortEntries(fresh: fresh != nil)
         grid.reloadData()
         tableView.reloadData()
         tableView.headerView?.needsDisplay = true
@@ -1143,8 +1209,10 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         tab.sortKey = key
         tab.ascending = ascending
         let keep = Set(selectedEntries().map(\.path))
-        entries = (try? Core.list(tab.url.path, hidden: showHidden).entries) ?? entries
-        sortEntries()
+        // A server is not asked again just to change the order.
+        let fresh = remote ? nil : try? Core.list(tab.url.path, hidden: showHidden).entries
+        entries = fresh ?? entries
+        sortEntries(fresh: fresh != nil)
         table.sortDescriptors = [NSSortDescriptor(key: key, ascending: ascending)]
         grid.reloadData()
         table.headerView?.needsDisplay = true
@@ -1236,7 +1304,7 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         let e = entries[ip.item]
         item.name.stringValue = e.name
         item.path = e.path
-        item.thumb.fallback = archive != nil ? Archive.icon(for: e) : NSWorkspace.shared.icon(forFile: e.path)
+        item.thumb.fallback = archive != nil || remote ? Archive.icon(for: e) : NSWorkspace.shared.icon(forFile: e.path)
         item.setDuration(media[e.path])
         item.thumb.path = e.is_dir || archive != nil ? "" : e.path
         if e.is_dir { item.thumb.needsDisplay = true }
@@ -1279,8 +1347,8 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         if !promised.isEmpty { return promised.contains { $0.archive == dir.path || dir.path.hasPrefix($0.archive + "/") } ? [] : .copy }
         let us = urls(info)
         guard !us.isEmpty else { return [] }
-        let d = dir.standardizedFileURL
-        if us.allSatisfy({ $0.deletingLastPathComponent().standardizedFileURL == d || $0.standardizedFileURL == d }) { return [] }
+        let d = dir.std
+        if us.allSatisfy({ $0.deletingLastPathComponent().std == d || $0.std == d }) { return [] }
         if NSEvent.modifierFlags.contains(.option) { return .copy }
         return sameVolume(us[0], dir) ? .move : .copy
     }

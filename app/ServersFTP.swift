@@ -79,6 +79,19 @@ enum FTPBridge {
     static var rclone: String? { Drive.rclone }
 
     static func entry(for path: String) -> Entry? { entries.first { $0.path == path } }
+    /// The connection a folder lies on.
+    static func entry(containing path: String) -> Entry? { entries.first { path == $0.path || path.hasPrefix($0.path + "/") } }
+
+    /// rclone remembers folder lists for minutes; «Оновити теку» makes it ask the server again. Safe off the main thread.
+    @discardableResult
+    static func forget(_ e: Entry, folder path: String) -> Bool {
+        guard let rc = e.rc, alive(e.pid) else { return false }
+        let inner = path.dropFirst(e.path.count).drop { $0 == "/" }
+        let body = inner.isEmpty ? [:] : ["dir": String(inner)]
+        guard let d = try? JSONSerialization.data(withJSONObject: body), let json = String(data: d, encoding: .utf8) else { return false }
+        return run("/usr/bin/curl", ["-s", "-f", "-m", "4", "--unix-socket", rc, "-X", "POST", "-H", "Content-Type: application/json", "-d", json,
+                                     "http://localhost/vfs/forget"], timeout: 8).status == 0
+    }
 
     static func load() {
         guard let d = try? Data(contentsOf: registryFile), let e = try? JSONDecoder().decode([Entry].self, from: d) else { entries = []; return }
@@ -232,7 +245,7 @@ enum FTPBridge {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: bin)
             proc.arguments = ["nfsmount", remote + inner, mp.path, "--vfs-cache-mode", "writes", "--cache-dir", cache.path,
-                              "--volname", Servers.title(address), "--dir-cache-time", "30s", "--contimeout", "15s", "--timeout", "60s",
+                              "--volname", Servers.title(address), "--dir-cache-time", "10m", "-o", "actimeo=1", "--contimeout", "15s", "--timeout", "60s",
                               "--retries", "2", "--low-level-retries", "2", "--log-file", logFile.path, "--log-level", "NOTICE",
                               "--rc", "--rc-addr", "unix://" + sock, "--rc-no-auth"]
             proc.environment = environment(base.merging(plan.env) { _, n in n })
