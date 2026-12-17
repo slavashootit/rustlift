@@ -715,7 +715,13 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         }
     }
 
-    private func isBundle(_ e: Entry) -> Bool { e.is_dir && ["app", "bundle", "framework", "fcpbundle", "photoslibrary"].contains(e.ext) }
+    /// A package (app, library, project) shows as one item and opens as a whole, as in Finder. The core gives folders no
+    /// extension, so it is read from the name here; no disk access, so a silent server cannot hold the main thread.
+    static let packageExts: Set<String> = ["app", "bundle", "framework", "plugin", "kext", "prefpane", "appex", "xpc",
+        "fcpbundle", "photoslibrary", "logicx", "musiclibrary", "tvlibrary", "imovielibrary", "band", "drp", "rtfd", "pages", "numbers", "key"]
+    private func isBundle(_ e: Entry) -> Bool {
+        e.is_dir && !e.is_link && Pane.packageExts.contains((e.name as NSString).pathExtension.lowercased())
+    }
 
     // MARK: loading
 
@@ -1494,7 +1500,14 @@ final class Pane: NSView, NSTableViewDataSource, NSTableViewDelegate, NSCollecti
         let app = NSApp.delegate as? AppDelegate
         func one(_ t: String, _ a: @escaping () -> Void) -> [NSMenuItem] { [ClosureItem(title: t, key: "", action: a)] }
         switch id {
-        case "open": return one("Відкрити") { [weak self] in self?.openSelection() }
+        case "open":
+            var items = one("Відкрити") { [weak self] in self?.openSelection() }
+            let sel = selectedEntries()
+            if sel.count == 1, isBundle(sel[0]), archive == nil {
+                let e = sel[0]
+                items += one("Показати вміст пакета") { [weak self] in self?.go(e.url) }
+            }
+            return items
         case "finder": return one("Показати у Finder") { DefaultViewer.revealInFinder(urls) }
         case "send": return Send.menuItem(for: urls, window: window).map { [$0] } ?? []
         case "addSidebar":
