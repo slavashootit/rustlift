@@ -434,6 +434,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
         sidebar.onOpen = { [weak self] url in self?.active.go(url); self?.active.focusContent() }
         sidebar.onVolumesChanged = { [weak self] vols in
             self?.indexVolumes(vols, force: false); self?.pending.poll(); self?.shelf.refresh(); self?.changes.recount()
+            // The status line's «Вільно» follows the disk cassettes.
+            if let self, self.active === self.left || self.active === self.right {
+                self.statusRight.stringValue = self.statusText(for: self.active).right
+            }
         }
         ejector.app = self
         ejector.say = { [weak self] text in self?.note(text) }
@@ -679,7 +683,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, PaneHost {
         // exFAT and other non-APFS disks report 0 for "important usage" (same fallback as the disk cassettes).
         // Not asked on a server: the answer may take as long as the server likes, and this runs at every click.
         if Servers.isRemote(p.tab.url.path) { return (left, "") }
-        let rv = try? p.tab.url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        // A fresh URL: the tab's own one keeps the free space it read the first time.
+        let rv = try? URL(fileURLWithPath: p.tab.url.path, isDirectory: true).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         let important = rv?.volumeAvailableCapacityForImportantUsage ?? 0
         let free: Int64? = important > 0 ? important : rv?.volumeAvailableCapacity.map(Int64.init)
         return (left, free.map { "Вільно \(T.size(UInt64(max($0, 0))))" } ?? "")

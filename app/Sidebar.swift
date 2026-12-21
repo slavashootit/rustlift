@@ -86,11 +86,38 @@ final class Sidebar: NSView {
         for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
             nc.addObserver(self, selector: #selector(reloadVolumes), name: n, object: nil)
         }
+        // Space freed outside Rustlift (Trash emptied in Finder, Terminal) sends no notification: look again
+        // on return to the app and now and then while it is in front.
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshFreeSpace),
+                                               name: NSApplication.didBecomeActiveNotification, object: nil)
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            if NSApp.isActive { self?.refreshFreeSpace() }
+        }
         Servers.load()
         FTPBridge.load()
         reloadVolumes()
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// Free bytes of a local volume. exFAT and other non-APFS disks report 0 for "important usage".
+    private static func freeBytes(_ v: URLResourceValues) -> UInt64 {
+        let important = UInt64(max(v.volumeAvailableCapacityForImportantUsage ?? 0, 0))
+        return important > 0 ? important : UInt64(max(v.volumeAvailableCapacity ?? 0, 0))
+    }
+
+    /// Rebuilds the sidebar only when some disk's free space moved noticeably. `volumes` holds no network folders.
+    @objc private func refreshFreeSpace() {
+        guard NSEvent.pressedMouseButtons == 0 else { return }
+        let moved = volumes.contains { vol in
+            guard vol.online else { return false }
+            // A fresh URL each time: a URL keeps the resource values it has already read.
+            let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+            guard let v = try? URL(fileURLWithPath: vol.path, isDirectory: true).resourceValues(forKeys: keys) else { return false }
+            let now = Self.freeBytes(v)
+            return max(now, vol.free) - min(now, vol.free) > 200_000_000
+        }
+        if moved { reloadVolumes() }
+    }
 
     @objc func reloadVolumes() {
         let keys: [URLResourceKey] = [.volumeNameKey, .volumeUUIDStringKey, .volumeTotalCapacityKey,
@@ -111,9 +138,7 @@ final class Sidebar: NSView {
             if throwaway.contains(u.std.path) { continue }
             // A network folder is not a disk of the catalog: it gets its own rows under the disks (T33, `Servers.shares`).
             if u.path.hasPrefix("/System/Volumes") || !(v.volumeIsLocal ?? true) { continue }
-            // exFAT and other non-APFS disks report 0 for "important usage"; fall back to plain free space.
-            let important = UInt64(max(v.volumeAvailableCapacityForImportantUsage ?? 0, 0))
-            let free = important > 0 ? important : UInt64(max(v.volumeAvailableCapacity ?? 0, 0))
+            let free = Self.freeBytes(v)
             let isInternal = v.volumeIsInternal ?? (u.path == "/")
             mounted.append(Volume(uuid: v.volumeUUIDString ?? "", name: v.volumeName ?? u.lastPathComponent, path: u.path,
                                   total: UInt64(v.volumeTotalCapacity ?? 0), free: free,

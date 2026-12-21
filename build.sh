@@ -51,8 +51,8 @@ cat > "$APP/Contents/Info.plist" <<'PL'
   <key>CFBundleDevelopmentRegion</key><string>uk</string>
   <key>CFBundleLocalizations</key><array><string>uk</string></array>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.1.3</string>
-  <key>CFBundleVersion</key><string>1.1.3</string>
+  <key>CFBundleShortVersionString</key><string>1.1.4</string>
+  <key>CFBundleVersion</key><string>1.1.4</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Rustlift підключає мережеві теки й сервери (SMB, NFS, WebDAV) з вашої локальної мережі.</string>
