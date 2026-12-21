@@ -162,7 +162,8 @@ final class Sidebar: NSView {
             case "trash": trashSection()
             case "disks":
                 header("Диски", section: "disks", plus: ("Підключитися до сервера… (⌥⌘K)", { [weak self] in self?.onConnect?() }))
-                for v in volumes { cassette(v) }
+                // Unplugged disks are not drawn at all (the user, 2026-12-21); search and ⌘⇧M still know them.
+                for v in volumes where v.online { cassette(v) }
                 serverRows()
             default: break
             }
@@ -218,6 +219,9 @@ final class Sidebar: NSView {
             let url = URL(fileURLWithPath: f.path, isDirectory: true)
             let here = Servers.isRemote(f.path) || fm.fileExists(atPath: f.path)
             let onServer = !here && Servers.bridgeTarget(for: f.path) != nil
+            // A favourite on an unplugged disk stays in the list but is not drawn until the disk is back.
+            if !here && !onServer && f.path.hasPrefix("/Volumes/")
+                && !fm.fileExists(atPath: "/Volumes/" + f.path.split(separator: "/")[1]) { continue }
             item(icon: LibraryController.icon(f), title: LibraryController.displayName(f), right: here ? "" : (onServer ? "сервер" : "у шухляді"), selected: here && isCurrent(url),
                  tip: (onServer ? "Тека на сервері: клік підключить сервер і відкриє її" : f.path.replacingOccurrences(of: fm.homeDirectoryForCurrentUser.path, with: "~"))
                      + "\nПеретягни — змінити порядок. Правий клік — перейменувати, прибрати з меню",
